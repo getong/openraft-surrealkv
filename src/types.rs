@@ -1,7 +1,8 @@
 //! Core OpenRaft type definitions and configuration.
 
+use openraft::BasicNode;
 use openraft::raft::responder::Responder;
-use openraft::{BasicNode, LogId};
+use openraft::type_config::alias::LogIdOf as LogId;
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 
@@ -10,6 +11,8 @@ pub type NodeId = u64;
 
 /// Define snapshot data as a cursor-backed byte buffer.
 pub type SnapshotData = Cursor<Vec<u8>>;
+
+pub type Snapshot<C = RaftTypeConfig> = openraft::type_config::alias::SnapshotOf<C, SnapshotData>;
 
 /// Define key-value request variants.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,12 +83,15 @@ impl openraft::RaftTypeConfig for RaftTypeConfig {
     type NodeId = NodeId;
     type Node = BasicNode;
     type Term = u64;
-    type LeaderId = openraft::impls::leader_id_std::LeaderId<Self>;
-    type Vote = openraft::Vote<Self>;
-    type Entry = openraft::Entry<Self>;
-    type SnapshotData = SnapshotData;
+    type LeaderId = openraft::impls::leader_id_std::LeaderId<u64, NodeId>;
+    type Vote = openraft::impls::Vote<Self::LeaderId>;
+    type Membership = openraft::impls::Membership<NodeId, BasicNode>;
+    type MembershipEdit = openraft::impls::ChangeMembers<NodeId, BasicNode>;
+    type Payload = openraft::impls::EntryPayload<KVRequest, Self::Membership>;
+    type Entry = openraft::type_config::alias::DefaultEntryOf<Self>;
+    type Batch<T: Send + 'static> = openraft::impls::InlineBatch<T>;
     type AsyncRuntime = openraft::TokioRuntime;
-    type Responder<T: Send + 'static> = Phase0Responder<T>;
+    type Responder<T: Send + 'static> = openraft::impls::OneshotResponder<Self, T>;
     type ErrorSource = openraft::AnyError;
 }
 

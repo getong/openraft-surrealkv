@@ -18,8 +18,8 @@ use crate::snapshot::{
 use crate::state::{
     AppliedState, CheckpointMetadata as PersistedCheckpointMetadata, DeltaInfo, MetadataManager,
 };
-use crate::types::{DeltaEntry, KVRequest, KVResponse, RaftTypeConfig, SnapshotFormat};
-use openraft::Snapshot;
+use crate::types::{DeltaEntry, KVRequest, KVResponse, RaftTypeConfig, Snapshot, SnapshotFormat};
+use openraft::type_config::alias::{EntryOf, LogIdOf, StoredMembershipOf};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -64,9 +64,9 @@ pub struct SurrealStorage {
     state_machine: Arc<RwLock<StateMachine>>,
     pub(crate) raft_logs: Arc<RwLock<BTreeMap<u64, LogEntry>>>,
     // Generic OpenRaft log entries for consensus replication.
-    pub(crate) raft_entries: Arc<RwLock<BTreeMap<u64, openraft::Entry<RaftTypeConfig>>>>,
-    pub(crate) last_purged_log_id: Arc<RwLock<Option<openraft::LogId<RaftTypeConfig>>>>,
-    pub(crate) last_membership: Arc<RwLock<openraft::StoredMembership<RaftTypeConfig>>>,
+    pub(crate) raft_entries: Arc<RwLock<BTreeMap<u64, EntryOf<RaftTypeConfig>>>>,
+    pub(crate) last_purged_log_id: Arc<RwLock<Option<LogIdOf<RaftTypeConfig>>>>,
+    pub(crate) last_membership: Arc<RwLock<StoredMembershipOf<RaftTypeConfig>>>,
     pub(crate) current_snapshot: Arc<RwLock<Option<Snapshot<RaftTypeConfig>>>>,
     merge_executor: Option<Arc<MergeExecutor>>,
 }
@@ -77,7 +77,7 @@ pub struct StateMachine {
     data: std::collections::HashMap<String, Vec<u8>>,
 }
 
-fn default_stored_membership() -> openraft::StoredMembership<RaftTypeConfig> {
+fn default_stored_membership() -> StoredMembershipOf<RaftTypeConfig> {
     let mut voters = BTreeSet::new();
     voters.insert(1);
     let membership = openraft::Membership::new_with_defaults(vec![voters], [1]);
@@ -636,8 +636,8 @@ mod tests {
         };
         let bytes = postcard::to_stdvec(&envelope).unwrap();
 
-        let delta_snapshot = Snapshot {
-            meta: openraft::SnapshotMeta::<RaftTypeConfig>::default(),
+        let delta_snapshot = Snapshot::<RaftTypeConfig> {
+            meta: openraft::type_config::alias::SnapshotMetaOf::<RaftTypeConfig>::default(),
             snapshot: Cursor::new(bytes),
         };
 
@@ -655,8 +655,8 @@ mod tests {
         );
         let storage = SurrealStorage::new(tree).await.unwrap();
 
-        let snapshot = Snapshot {
-            meta: openraft::SnapshotMeta::<RaftTypeConfig>::default(),
+        let snapshot = Snapshot::<RaftTypeConfig> {
+            meta: openraft::type_config::alias::SnapshotMetaOf::<RaftTypeConfig>::default(),
             snapshot: Cursor::new(vec![1, 2, 3, 4, 5]),
         };
 
@@ -691,8 +691,8 @@ mod tests {
         };
         let bytes = postcard::to_stdvec(&envelope).unwrap();
 
-        let snapshot = Snapshot {
-            meta: openraft::SnapshotMeta::<RaftTypeConfig>::default(),
+        let snapshot = Snapshot::<RaftTypeConfig> {
+            meta: openraft::type_config::alias::SnapshotMetaOf::<RaftTypeConfig>::default(),
             snapshot: Cursor::new(bytes),
         };
 

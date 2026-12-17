@@ -1,6 +1,7 @@
-use openraft::Snapshot;
+use openraft::type_config::alias::SnapshotMetaOf;
 use openraft_surrealkv::snapshot::DeltaSnapshotCodec;
 use openraft_surrealkv::storage::SurrealStorage;
+use openraft_surrealkv::types::Snapshot;
 use openraft_surrealkv::types::{
     DeltaEntry, DeltaMetadata, KVRequest, RaftTypeConfig, SnapshotFormat,
 };
@@ -68,8 +69,8 @@ async fn test_logging_base_mismatch_contains_structured_fields() {
         payload: compressed,
     };
 
-    let snapshot = Snapshot {
-        meta: openraft::SnapshotMeta::<RaftTypeConfig>::default(),
+    let snapshot = Snapshot::<RaftTypeConfig> {
+        meta: SnapshotMetaOf::<RaftTypeConfig>::default(),
         snapshot: std::io::Cursor::new(postcard::to_stdvec(&envelope).unwrap()),
     };
 
@@ -100,8 +101,8 @@ async fn test_logging_invalid_payload_contains_reject_stage() {
     );
     let storage = SurrealStorage::new(tree).await.unwrap();
 
-    let snapshot = Snapshot {
-        meta: openraft::SnapshotMeta::<RaftTypeConfig>::default(),
+    let snapshot = Snapshot::<RaftTypeConfig> {
+        meta: SnapshotMetaOf::<RaftTypeConfig>::default(),
         snapshot: std::io::Cursor::new(vec![1, 2, 3, 4]),
     };
 
@@ -140,8 +141,8 @@ async fn test_logging_corrupted_delta_contains_decode_stage() {
         payload: vec![1, 2, 3, 4, 5],
     };
 
-    let snapshot = Snapshot {
-        meta: openraft::SnapshotMeta::<RaftTypeConfig>::default(),
+    let snapshot = Snapshot::<RaftTypeConfig> {
+        meta: SnapshotMetaOf::<RaftTypeConfig>::default(),
         snapshot: std::io::Cursor::new(postcard::to_stdvec(&envelope).unwrap()),
     };
 

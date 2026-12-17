@@ -5,12 +5,14 @@
 
 use crate::state::{AppliedState, VotingState};
 use crate::storage::SurrealStorage;
-use crate::types::{KVResponse, RaftTypeConfig};
+use crate::types::{KVResponse, RaftTypeConfig, Snapshot, SnapshotData};
 use openraft::storage::{
     IOFlushed, LogState, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine,
-    Snapshot, SnapshotMeta,
 };
-use openraft::{EntryPayload, OptionalSend, StoredMembership, Vote};
+use openraft::type_config::alias::{
+    SnapshotMetaOf as SnapshotMeta, StoredMembershipOf as StoredMembership, VoteOf as Vote,
+};
+use openraft::{EntryPayload, OptionalSend};
 use std::fmt::Debug;
 use std::io;
 use std::ops::{Bound, RangeBounds};
@@ -61,11 +63,14 @@ impl RaftLogReader<RaftTypeConfig> for SurrealStorage {
         }
 
         let v = self.metadata().get_voting_state().await;
-        Ok(v.voted_for.map(|id| Vote::new(v.current_term, id)))
+        Ok(v.voted_for
+            .map(|id| Vote::<RaftTypeConfig>::new(v.current_term, id)))
     }
 }
 
 impl RaftSnapshotBuilder<RaftTypeConfig> for SurrealStorage {
+    type SnapshotData = SnapshotData;
+
     async fn build_snapshot(&mut self) -> Result<Snapshot<RaftTypeConfig>, io::Error> {
         let applied = self.metadata().get_applied_state().await;
         let mut snap = self
@@ -81,6 +86,7 @@ impl RaftSnapshotBuilder<RaftTypeConfig> for SurrealStorage {
 }
 
 impl RaftStateMachine<RaftTypeConfig> for SurrealStorage {
+    type SnapshotData = SnapshotData;
     type SnapshotBuilder = SurrealStorage;
 
     async fn applied_state(
@@ -122,7 +128,7 @@ impl RaftStateMachine<RaftTypeConfig> for SurrealStorage {
                 EntryPayload::Blank => KVResponse::Ok,
                 EntryPayload::Membership(membership) => {
                     *self.last_membership.write().await =
-                        StoredMembership::new(Some(log_id), membership);
+                        StoredMembership::<RaftTypeConfig>::new(Some(log_id), membership);
                     KVResponse::Ok
                 }
                 EntryPayload::Normal(req) => {
@@ -154,18 +160,12 @@ impl RaftStateMachine<RaftTypeConfig> for SurrealStorage {
         self.clone()
     }
 
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> Result<<RaftTypeConfig as openraft::RaftTypeConfig>::SnapshotData, io::Error> {
-        Ok(std::io::Cursor::new(Vec::new()))
-    }
-
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMeta<RaftTypeConfig>,
-        snapshot: <RaftTypeConfig as openraft::RaftTypeConfig>::SnapshotData,
+        snapshot: SnapshotData,
     ) -> Result<(), io::Error> {
-        let incoming = Snapshot {
+        let incoming = Snapshot::<RaftTypeConfig> {
             meta: meta.clone(),
             snapshot,
         };
@@ -226,7 +226,7 @@ impl RaftLogStorage<RaftTypeConfig> for SurrealStorage {
         self.metadata()
             .save_voting_state(VotingState {
                 current_term: vote.leader_id.term,
-                voted_for: vote.leader_id.voted_for,
+                voted_for: Some(vote.leader_id.voted_for),
             })
             .await
             .map_err(io::Error::other)?;
@@ -286,5 +286,13 @@ impl RaftLogStorage<RaftTypeConfig> for SurrealStorage {
         logs.retain(|idx, _| *idx > log_id.index);
         *self.last_purged_log_id.write().await = Some(log_id);
         Ok(())
+    }
+}
+
+impl openraft_legacy::network_v1::SnapshotReceiverFactory<RaftTypeConfig> for SurrealStorage {
+    type SnapshotReceiver = SnapshotData;
+
+    async fn begin_receiving_snapshot(&mut self) -> Result<Self::SnapshotReceiver, io::Error> {
+        Ok(std::io::Cursor::new(Vec::new()))
     }
 }

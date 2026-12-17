@@ -1,16 +1,15 @@
 use openraft::errors::RaftError;
 use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
-use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
+use openraft::type_config::alias::{SnapshotMetaOf as SnapshotMeta, VoteOf as Vote};
+use openraft_legacy::network_v1::{
+    AppendEntriesResponse, InstallSnapshotError, InstallSnapshotRequest, InstallSnapshotResponse,
 };
-use openraft::storage::SnapshotMeta;
-use openraft::{Snapshot, Vote};
 use openraft_surrealkv::network::GrpcRaftNetworkFactory;
 use openraft_surrealkv::network::server::{
     RaftServiceHandler, ServerConfig, start_server, start_server_with_shutdown,
 };
-use openraft_surrealkv::types::RaftTypeConfig;
+use openraft_surrealkv::types::{RaftTypeConfig, Snapshot};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -57,13 +56,16 @@ impl RaftServiceHandler for MockHandler {
     async fn install_snapshot(
         &self,
         req: InstallSnapshotRequest<RaftTypeConfig>,
-    ) -> Result<InstallSnapshotResponse<RaftTypeConfig>, RaftError<RaftTypeConfig>> {
+    ) -> Result<
+        InstallSnapshotResponse<RaftTypeConfig>,
+        RaftError<RaftTypeConfig, InstallSnapshotError>,
+    > {
         Ok(InstallSnapshotResponse { vote: req.vote })
     }
 }
 
 fn make_vote(term: u64, node_id: u64) -> Vote<RaftTypeConfig> {
-    Vote::new(term, node_id)
+    Vote::<RaftTypeConfig>::new(term, node_id)
 }
 
 fn make_append_req(term: u64, node_id: u64) -> AppendEntriesRequest<RaftTypeConfig> {
@@ -79,12 +81,13 @@ fn make_vote_req(term: u64, node_id: u64) -> VoteRequest<RaftTypeConfig> {
     VoteRequest {
         vote: make_vote(term, node_id),
         last_log_id: None,
+        leadership_transfer_from: None,
     }
 }
 
 fn make_snapshot(bytes: &[u8]) -> Snapshot<RaftTypeConfig> {
-    Snapshot {
-        meta: SnapshotMeta::default(),
+    Snapshot::<RaftTypeConfig> {
+        meta: SnapshotMeta::<RaftTypeConfig>::default(),
         snapshot: Cursor::new(bytes.to_vec()),
     }
 }
@@ -133,7 +136,7 @@ async fn test_network_integration() -> anyhow::Result<()> {
         .await;
     let append_req = make_append_req(1, 1);
     let append_resp = client1.append_entries(append_req, rpc_option()).await?;
-    assert!(matches!(append_resp, AppendEntriesResponse::Success));
+    assert_eq!(append_resp, Ok(None));
 
     // Test RequestVote to Node 2
     let mut client2 = factory
@@ -182,7 +185,10 @@ async fn test_graceful_shutdown() -> anyhow::Result<()> {
     let mut client = factory.new_client(1, &openraft::BasicNode::new(addr)).await;
 
     let append_req = make_append_req(3, 1);
-    client.append_entries(append_req, rpc_option()).await?;
+    assert_eq!(
+        client.append_entries(append_req, rpc_option()).await?,
+        Ok(None)
+    );
 
     shutdown_tx.send(()).ok();
     timeout(Duration::from_secs(2), join).await???;
@@ -203,7 +209,7 @@ async fn test_connection_reuse_stress() -> anyhow::Result<()> {
 
     // Warm up one connection, then assert it is reused across repeated RPCs.
     let warmup = make_append_req(10, 1);
-    client.append_entries(warmup, rpc_option()).await?;
+    assert_eq!(client.append_entries(warmup, rpc_option()).await?, Ok(None));
 
     let baseline = factory.cached_connection_count().await;
     assert_eq!(baseline, 1);
@@ -211,7 +217,7 @@ async fn test_connection_reuse_stress() -> anyhow::Result<()> {
     for i in 0..REUSE_STRESS_ROUNDS {
         let append_req = make_append_req(11 + i, 1);
         let append_resp = client.append_entries(append_req, rpc_option()).await?;
-        assert!(matches!(append_resp, AppendEntriesResponse::Success));
+        assert_eq!(append_resp, Ok(None));
 
         let vote_req = make_vote_req(11 + i, 1);
         let vote_resp = client.vote(vote_req, rpc_option()).await?;
@@ -254,8 +260,14 @@ async fn test_connection_reuse_stress_two_targets() -> anyhow::Result<()> {
 
     // Warm up both targets so the pool should stabilize at 2 cached connections.
     let warmup = make_append_req(30, 1);
-    client1.append_entries(warmup.clone(), rpc_option()).await?;
-    client2.append_entries(warmup, rpc_option()).await?;
+    assert_eq!(
+        client1.append_entries(warmup.clone(), rpc_option()).await?,
+        Ok(None)
+    );
+    assert_eq!(
+        client2.append_entries(warmup, rpc_option()).await?,
+        Ok(None)
+    );
 
     let baseline = factory.cached_connection_count().await;
     assert_eq!(baseline, 2);
@@ -266,8 +278,8 @@ async fn test_connection_reuse_stress_two_targets() -> anyhow::Result<()> {
 
         let r1 = client1.append_entries(append1, rpc_option()).await?;
         let r2 = client2.append_entries(append2, rpc_option()).await?;
-        assert!(matches!(r1, AppendEntriesResponse::Success));
-        assert!(matches!(r2, AppendEntriesResponse::Success));
+        assert_eq!(r1, Ok(None));
+        assert_eq!(r2, Ok(None));
 
         let v1 = client1.vote(make_vote_req(31 + i, 1), rpc_option()).await?;
         let v2 = client2.vote(make_vote_req(31 + i, 2), rpc_option()).await?;

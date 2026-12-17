@@ -10,14 +10,14 @@
 //! - [`client`]: Client-side gRPC abstractions and connection pooling.
 //! - [`server`]: Server-side gRPC handlers for Raft RPCs.
 
-use crate::types::{NodeId, RaftTypeConfig};
+use crate::types::{NodeId, RaftTypeConfig, Snapshot, SnapshotData};
 use openraft::errors::{NetworkError, RPCError, ReplicationClosed, StreamingError};
 use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, SnapshotResponse,
-    VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
-use openraft::{Snapshot, Vote};
+use openraft::type_config::alias::VoteOf as Vote;
+use openraft_legacy::network_v1::{InstallSnapshotRequest, SnapshotMeta};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -86,11 +86,15 @@ impl GrpcRaftNetwork {
 }
 
 impl RaftNetworkV2<RaftTypeConfig> for GrpcRaftNetwork {
+    type SnapshotData = SnapshotData;
+
     async fn append_entries(
         &mut self,
         req: AppendEntriesRequest<RaftTypeConfig>,
         _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<RaftTypeConfig>, RPCError<RaftTypeConfig>> {
+    ) -> Result<AppendResult<RaftTypeConfig>, RPCError<RaftTypeConfig>> {
+        let prev_log_id = req.prev_log_id;
+        let last_log_id = req.last_log_id();
         let mut client = self
             .connection_pool
             .get_client(self.target)
@@ -100,6 +104,7 @@ impl RaftNetworkV2<RaftTypeConfig> for GrpcRaftNetwork {
         client
             .append_entries(req)
             .await
+            .map(|response| response.into_append_result(prev_log_id, last_log_id))
             .map_err(|e| Self::convert_to_rpc_error(&e))
     }
 
@@ -139,11 +144,12 @@ impl RaftNetworkV2<RaftTypeConfig> for GrpcRaftNetwork {
         let bytes = snapshot.snapshot.into_inner();
         let mut offset = 0usize;
         let mut last_vote = vote;
+        let meta = SnapshotMeta::new(snapshot.meta, uuid::Uuid::new_v4().to_string());
 
         if bytes.is_empty() {
             let req = InstallSnapshotRequest {
                 vote,
-                meta: snapshot.meta,
+                meta,
                 offset: 0,
                 data: vec![],
                 done: true,
@@ -162,7 +168,7 @@ impl RaftNetworkV2<RaftTypeConfig> for GrpcRaftNetwork {
             let end = std::cmp::min(offset + chunk_size, bytes.len());
             let req = InstallSnapshotRequest {
                 vote,
-                meta: snapshot.meta.clone(),
+                meta: meta.clone(),
                 offset: offset as u64,
                 data: bytes[offset..end].to_vec(),
                 done: end == bytes.len(),

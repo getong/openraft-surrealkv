@@ -8,8 +8,8 @@
 
 use crate::error::{Error, Result};
 use crate::state::SnapshotMetaState;
-use crate::types::{DeltaEntry, DeltaMetadata, RaftTypeConfig, SnapshotFormat};
-use openraft::Snapshot;
+use crate::types::{DeltaEntry, DeltaMetadata, RaftTypeConfig, Snapshot, SnapshotFormat};
+use openraft::type_config::alias::{MembershipOf, SnapshotMetaOf};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
@@ -274,7 +274,7 @@ impl RaftSnapshotBuilder {
     }
 
     // Build a single-node membership baseline from startup-injected identity.
-    fn build_local_membership(&self) -> Result<openraft::Membership<RaftTypeConfig>> {
+    fn build_local_membership(&self) -> Result<MembershipOf<RaftTypeConfig>> {
         let mut voters = BTreeSet::new();
         voters.insert(self.build_cfg.node_id);
 
@@ -288,18 +288,15 @@ impl RaftSnapshotBuilder {
             .map_err(|e| Error::Snapshot(format!("membership build failed: {}", e)))
     }
 
-    fn build_snapshot_meta(
-        &self,
-        applied_index: u64,
-        snapshot_id: String,
-    ) -> Result<openraft::SnapshotMeta<RaftTypeConfig>> {
+    fn build_snapshot_meta(&self, applied_index: u64) -> Result<SnapshotMetaOf<RaftTypeConfig>> {
         let membership = self.build_local_membership()?;
-        Ok(openraft::SnapshotMeta::<RaftTypeConfig> {
-            last_log_id: Some(openraft::LogId::<RaftTypeConfig>::new_term_index(
-                self.build_cfg.current_term,
-                applied_index,
-            )),
-            snapshot_id,
+        Ok(SnapshotMetaOf::<RaftTypeConfig> {
+            last_log_id: Some(
+                openraft::type_config::alias::LogIdOf::<RaftTypeConfig>::new_term_index(
+                    self.build_cfg.current_term,
+                    applied_index,
+                ),
+            ),
             last_membership: openraft::StoredMembership::new(None, membership),
         })
     }
@@ -352,10 +349,9 @@ impl RaftSnapshotBuilder {
                 .map_err(|e| Error::Snapshot(format!("encode delta envelope failed: {}", e)))?;
 
             // Keep membership baseline aligned with startup-injected node identity.
-            let snapshot_meta = self
-                .build_snapshot_meta(applied_index, format!("delta-{}-{}", applied_index, now))?;
+            let snapshot_meta = self.build_snapshot_meta(applied_index)?;
 
-            return Ok(Snapshot {
+            return Ok(Snapshot::<RaftTypeConfig> {
                 meta: snapshot_meta,
                 snapshot: Cursor::new(bytes),
             });
@@ -401,12 +397,9 @@ impl RaftSnapshotBuilder {
             .map_err(|e| Error::Snapshot(format!("encode full envelope failed: {}", e)))?;
 
         // Keep membership baseline aligned with startup-injected node identity.
-        let snapshot_meta = self.build_snapshot_meta(
-            applied_index,
-            format!("full-{}-{}", applied_index, timestamp),
-        )?;
+        let snapshot_meta = self.build_snapshot_meta(applied_index)?;
 
-        Ok(Snapshot {
+        Ok(Snapshot::<RaftTypeConfig> {
             meta: snapshot_meta,
             snapshot: Cursor::new(envelope_bytes),
         })
@@ -417,7 +410,7 @@ impl RaftSnapshotBuilder {
         let ts = now_secs();
         let restore_dir = PathBuf::from("target/restored").join(format!("snapshot-{}", ts));
 
-        let Snapshot { meta, snapshot } = snapshot;
+        let openraft::Snapshot { meta, snapshot } = snapshot;
         let raw = snapshot.into_inner();
         if let Ok(envelope) = postcard::from_bytes::<SnapshotEnvelope>(&raw) {
             match envelope.metadata.format {
@@ -479,7 +472,10 @@ mod tests {
         let snapshot = builder.build_snapshot(100).await.unwrap();
 
         assert!(!snapshot.snapshot.get_ref().is_empty());
-        assert!(!snapshot.meta.snapshot_id.is_empty());
+        assert!(matches!(
+            decode_snapshot_payload(snapshot.snapshot.get_ref()).unwrap(),
+            Some(DecodedSnapshotPayload::Full(_))
+        ));
         assert_eq!(
             snapshot.meta.last_log_id.as_ref().map(|x| x.index),
             Some(100)

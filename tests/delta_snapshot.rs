@@ -22,7 +22,10 @@ async fn test_auto_build_selects_delta_when_entry_threshold_is_reached() {
 
     // First snapshot must be full and establishes baseline.
     let baseline = storage.build_snapshot_auto(1).await.unwrap();
-    assert!(baseline.meta.snapshot_id.starts_with("full-"));
+    assert!(matches!(
+        decode_snapshot_payload(baseline.snapshot.get_ref()).unwrap(),
+        Some(DecodedSnapshotPayload::Full(_))
+    ));
 
     for i in 1..=1000u64 {
         let req = KVRequest::Set {
@@ -33,7 +36,10 @@ async fn test_auto_build_selects_delta_when_entry_threshold_is_reached() {
     }
 
     let snapshot = storage.build_snapshot_auto(1).await.unwrap();
-    assert!(snapshot.meta.snapshot_id.starts_with("delta-"));
+    assert!(matches!(
+        decode_snapshot_payload(snapshot.snapshot.get_ref()).unwrap(),
+        Some(DecodedSnapshotPayload::Delta { .. })
+    ));
 
     let decoded_payload = decode_snapshot_payload(snapshot.snapshot.get_ref())
         .unwrap()
@@ -71,7 +77,10 @@ async fn test_auto_build_falls_back_to_full_when_no_delta_entries() {
     let storage = SurrealStorage::new(tree).await.unwrap();
 
     let snapshot = storage.build_snapshot_auto(1).await.unwrap();
-    assert!(snapshot.meta.snapshot_id.starts_with("full-"));
+    assert!(matches!(
+        decode_snapshot_payload(snapshot.snapshot.get_ref()).unwrap(),
+        Some(DecodedSnapshotPayload::Full(_))
+    ));
 
     let decoded = decode_delta_entries_from_payload(snapshot.snapshot.get_ref()).unwrap();
     assert!(decoded.is_none());
@@ -101,7 +110,10 @@ async fn test_install_snapshot_auto_replays_delta_entries() {
     }
 
     let snapshot = src.build_snapshot_auto(1).await.unwrap();
-    assert!(snapshot.meta.snapshot_id.starts_with("delta-"));
+    assert!(matches!(
+        decode_snapshot_payload(snapshot.snapshot.get_ref()).unwrap(),
+        Some(DecodedSnapshotPayload::Delta { .. })
+    ));
 
     let dst_dir = TempDir::new().unwrap();
     let dst_tree = Arc::new(
@@ -174,7 +186,10 @@ async fn test_delta_size_threshold_under_5mb() {
     }
 
     let snapshot = storage.build_snapshot_auto(1).await.unwrap();
-    assert!(snapshot.meta.snapshot_id.starts_with("delta-"));
+    assert!(matches!(
+        decode_snapshot_payload(snapshot.snapshot.get_ref()).unwrap(),
+        Some(DecodedSnapshotPayload::Delta { .. })
+    ));
 
     let decoded = decode_snapshot_payload(snapshot.snapshot.get_ref())
         .unwrap()

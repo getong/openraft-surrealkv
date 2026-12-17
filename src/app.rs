@@ -13,7 +13,7 @@ pub struct RaftNode {
     pub is_standalone: bool,
     pub node_id: u64,
     storage: Arc<SurrealStorage>,
-    raft: Option<openraft::Raft<RaftTypeConfig>>,
+    raft: Option<openraft::Raft<RaftTypeConfig, SurrealStorage>>,
 }
 
 impl RaftNode {
@@ -141,7 +141,7 @@ impl RaftNode {
             .map_err(|e| anyhow::anyhow!("client_write fallback failed: {}", e))
     }
 
-    pub fn raft_handle(&self) -> Option<openraft::Raft<RaftTypeConfig>> {
+    pub fn raft_handle(&self) -> Option<openraft::Raft<RaftTypeConfig, SurrealStorage>> {
         self.raft.clone()
     }
 

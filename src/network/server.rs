@@ -8,9 +8,10 @@
 use crate::error::{Error, Result};
 use crate::types::RaftTypeConfig;
 use openraft::errors::RaftError;
-use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
+use openraft_legacy::network_v1::{
+    AppendEntriesResponse, ChunkedSnapshotReceiver, InstallSnapshotError, InstallSnapshotRequest,
+    InstallSnapshotResponse,
 };
 use std::future::{Future, pending};
 use std::sync::Arc;
@@ -38,17 +39,22 @@ pub trait RaftServiceHandler: Send + Sync + 'static {
     async fn install_snapshot(
         &self,
         req: InstallSnapshotRequest<RaftTypeConfig>,
-    ) -> std::result::Result<InstallSnapshotResponse<RaftTypeConfig>, RaftError<RaftTypeConfig>>;
+    ) -> std::result::Result<
+        InstallSnapshotResponse<RaftTypeConfig>,
+        RaftError<RaftTypeConfig, InstallSnapshotError>,
+    >;
 }
 
 // Implement RaftServiceHandler for OpenRaft's Raft instance
 #[async_trait::async_trait]
-impl RaftServiceHandler for openraft::Raft<RaftTypeConfig> {
+impl RaftServiceHandler for openraft::Raft<RaftTypeConfig, crate::storage::SurrealStorage> {
     async fn append_entries(
         &self,
         req: AppendEntriesRequest<RaftTypeConfig>,
     ) -> std::result::Result<AppendEntriesResponse<RaftTypeConfig>, RaftError<RaftTypeConfig>> {
-        self.append_entries(req).await
+        self.append_entries(req)
+            .await
+            .map(AppendEntriesResponse::from)
     }
 
     async fn vote(
@@ -61,9 +67,11 @@ impl RaftServiceHandler for openraft::Raft<RaftTypeConfig> {
     async fn install_snapshot(
         &self,
         req: InstallSnapshotRequest<RaftTypeConfig>,
-    ) -> std::result::Result<InstallSnapshotResponse<RaftTypeConfig>, RaftError<RaftTypeConfig>>
-    {
-        self.install_snapshot(req).await
+    ) -> std::result::Result<
+        InstallSnapshotResponse<RaftTypeConfig>,
+        RaftError<RaftTypeConfig, InstallSnapshotError>,
+    > {
+        ChunkedSnapshotReceiver::install_snapshot(self, req).await
     }
 }
 

@@ -52,10 +52,7 @@ async fn main() -> Result<()> {
     // 5. Build a snapshot (merge eligibility is checked automatically).
     println!("📸 Building snapshot...");
     let snapshot = storage.build_snapshot_auto(1).await?;
-    println!(
-        "✅ Snapshot build completed, snapshot_id={}",
-        snapshot.meta.snapshot_id
-    );
+    println!("✅ Snapshot build completed, metadata={}", snapshot.meta);
     println!(
         "   (a background merge job is scheduled automatically when policy thresholds are met)\n"
     );

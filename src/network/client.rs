@@ -7,9 +7,9 @@
 
 use crate::error::{Error, Result};
 use crate::types::{NodeId, RaftTypeConfig};
-use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
+use openraft_legacy::network_v1::{
+    AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
