@@ -2,6 +2,7 @@ use crate::api::handlers::{
     AppState, delete_key, get_key, health_check, put_key, ready_check, status,
 };
 use crate::app::RaftNode;
+use crate::discovery::Discovery;
 use crate::metrics::render_metrics;
 use crate::storage::SurrealStorage;
 use axum::{
@@ -26,6 +27,29 @@ pub struct HttpServer {
 }
 
 impl HttpServer {
+    pub fn with_discovery(mut self, discovery: Arc<Discovery>, node: Arc<RaftNode>) -> Self {
+        self.app = self.app.route(
+            "/cluster",
+            get(move || {
+                let discovery = discovery.clone();
+                let node = node.clone();
+                async move {
+                    discovery
+                        .status(&node)
+                        .await
+                        .map(axum::Json)
+                        .map_err(|error| {
+                            (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                error.to_string(),
+                            )
+                        })
+                }
+            }),
+        );
+        self
+    }
+
     /// Create an HTTP server that serves storage directly (without a Raft handle).
     pub fn new(storage: Arc<SurrealStorage>, node_id: u64, port: u16) -> Self {
         let state = AppState {
@@ -55,9 +79,9 @@ impl HttpServer {
     fn with_app_state(state: AppState, port: u16) -> Self {
         let app = Router::new()
             // Key-value routes.
-            .route("/kv/:key", get(get_key))
-            .route("/kv/:key", post(put_key))
-            .route("/kv/:key", delete(delete_key))
+            .route("/kv/{key}", get(get_key))
+            .route("/kv/{key}", post(put_key))
+            .route("/kv/{key}", delete(delete_key))
             // Probe and status routes.
             .route("/health", get(health_check))
             .route("/ready", get(ready_check))

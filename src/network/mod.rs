@@ -64,9 +64,10 @@ impl GrpcRaftNetworkFactory {
 impl RaftNetworkFactory<RaftTypeConfig> for GrpcRaftNetworkFactory {
     type Network = GrpcRaftNetwork;
 
-    async fn new_client(&mut self, target: NodeId, _node: &openraft::BasicNode) -> Self::Network {
+    async fn new_client(&mut self, target: NodeId, node: &openraft::BasicNode) -> Self::Network {
         GrpcRaftNetwork {
             target,
+            addr: node.addr.clone(),
             connection_pool: self.connection_pool.clone(),
         }
     }
@@ -76,6 +77,7 @@ impl RaftNetworkFactory<RaftTypeConfig> for GrpcRaftNetworkFactory {
 #[derive(Clone)]
 pub struct GrpcRaftNetwork {
     target: NodeId,
+    addr: String,
     connection_pool: client::ConnectionPool,
 }
 
@@ -97,7 +99,7 @@ impl RaftNetworkV2<RaftTypeConfig> for GrpcRaftNetwork {
         let last_log_id = req.last_log_id();
         let mut client = self
             .connection_pool
-            .get_client(self.target)
+            .get_client_at(self.target, &self.addr)
             .await
             .map_err(|e| Self::convert_to_rpc_error(&e))?;
 
@@ -115,7 +117,7 @@ impl RaftNetworkV2<RaftTypeConfig> for GrpcRaftNetwork {
     ) -> Result<VoteResponse<RaftTypeConfig>, RPCError<RaftTypeConfig>> {
         let mut client = self
             .connection_pool
-            .get_client(self.target)
+            .get_client_at(self.target, &self.addr)
             .await
             .map_err(|e| Self::convert_to_rpc_error(&e))?;
 
@@ -136,7 +138,7 @@ impl RaftNetworkV2<RaftTypeConfig> for GrpcRaftNetwork {
 
         let mut client = self
             .connection_pool
-            .get_client(self.target)
+            .get_client_at(self.target, &self.addr)
             .await
             .map_err(|e| StreamingError::from(Self::convert_to_rpc_error(&e)))?;
 

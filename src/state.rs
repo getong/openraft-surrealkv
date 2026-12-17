@@ -244,6 +244,14 @@ pub struct MetadataManager {
 }
 
 impl MetadataManager {
+    pub(crate) async fn set_applied_cache(&self, state: AppliedState) {
+        *self.applied_state.write().await = state;
+    }
+
+    pub(crate) async fn set_voting_cache(&self, state: VotingState) {
+        *self.voting_state.write().await = state;
+    }
+
     /// Create a new metadata manager with the given SurrealKV tree
     pub fn new(tree: Arc<Tree>) -> Self {
         MetadataManager {

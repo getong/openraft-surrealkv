@@ -20,10 +20,10 @@ use crate::state::{
 };
 use crate::types::{DeltaEntry, KVRequest, KVResponse, RaftTypeConfig, Snapshot, SnapshotFormat};
 use openraft::type_config::alias::{EntryOf, LogIdOf, StoredMembershipOf};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::sync::Arc;
-use surrealkv::Tree;
+use surrealkv::{Durability, LSMIterator, Tree};
 use tokio::sync::RwLock;
 use tracing::{error, warn};
 
@@ -67,6 +67,7 @@ pub struct SurrealStorage {
     pub(crate) raft_entries: Arc<RwLock<BTreeMap<u64, EntryOf<RaftTypeConfig>>>>,
     pub(crate) last_purged_log_id: Arc<RwLock<Option<LogIdOf<RaftTypeConfig>>>>,
     pub(crate) last_membership: Arc<RwLock<StoredMembershipOf<RaftTypeConfig>>>,
+    pub(crate) last_applied_log_id: Arc<RwLock<Option<LogIdOf<RaftTypeConfig>>>>,
     pub(crate) current_snapshot: Arc<RwLock<Option<Snapshot<RaftTypeConfig>>>>,
     merge_executor: Option<Arc<MergeExecutor>>,
 }
@@ -77,11 +78,19 @@ pub struct StateMachine {
     data: std::collections::HashMap<String, Vec<u8>>,
 }
 
-fn default_stored_membership() -> StoredMembershipOf<RaftTypeConfig> {
-    let mut voters = BTreeSet::new();
-    voters.insert(1);
-    let membership = openraft::Membership::new_with_defaults(vec![voters], [1]);
-    openraft::StoredMembership::new(None, membership)
+#[derive(Serialize, Deserialize)]
+struct RaftStateSnapshot {
+    last_applied: Option<LogIdOf<RaftTypeConfig>>,
+    membership: StoredMembershipOf<RaftTypeConfig>,
+    data: BTreeMap<String, Vec<u8>>,
+}
+
+fn write_application_request(txn: &mut surrealkv::Transaction, request: &KVRequest) -> Result<()> {
+    match request {
+        KVRequest::Set { key, value } => txn.set(format!("app_data:{key}").as_bytes(), value)?,
+        KVRequest::Delete { key } => txn.delete(format!("app_data:{key}").as_bytes())?,
+    }
+    Ok(())
 }
 
 impl SurrealStorage {
@@ -90,15 +99,81 @@ impl SurrealStorage {
         let metadata = Arc::new(MetadataManager::new(tree.clone()));
         metadata.load().await?;
 
+        let txn = tree.begin()?;
+        let mut raft_entries = BTreeMap::new();
+        let mut raft_logs = BTreeMap::new();
+        let mut entries = txn.range(b"raft_entry_v3:", b"raft_entry_v3;")?;
+        entries.seek_first()?;
+        while entries.valid() {
+            let entry: EntryOf<RaftTypeConfig> = postcard::from_bytes(&entries.value()?)?;
+            if let openraft::EntryPayload::Normal(request) = &entry.payload {
+                raft_logs.insert(
+                    entry.log_id.index,
+                    LogEntry::new(
+                        **entry.log_id.committed_leader_id(),
+                        entry.log_id.index,
+                        postcard::to_stdvec(request)?,
+                    ),
+                );
+            }
+            raft_entries.insert(entry.log_id.index, entry);
+            entries.next()?;
+        }
+        let mut data = std::collections::HashMap::new();
+        let mut values = txn.range(b"app_data:", b"app_data;")?;
+        values.seek_first()?;
+        while values.valid() {
+            let key = String::from_utf8(values.key().user_key()[b"app_data:".len()..].to_vec())
+                .map_err(|error| Error::Storage(error.to_string()))?;
+            data.insert(key, values.value()?.to_vec());
+            values.next()?;
+        }
+        let membership = txn
+            .get(b"raft_membership_v3")?
+            .map(|bytes| postcard::from_bytes(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        let last_applied = txn
+            .get(b"raft_applied_log_v3")?
+            .map(|bytes| postcard::from_bytes(&bytes))
+            .transpose()?;
+        let last_purged = txn
+            .get(b"raft_purged_v3")?
+            .map(|bytes| postcard::from_bytes(&bytes))
+            .transpose()?;
+        let snapshot = txn
+            .get(b"raft_snapshot_v3")?
+            .map(|bytes| -> Result<_> {
+                let state: RaftStateSnapshot = postcard::from_bytes(&bytes)?;
+                Ok(Snapshot::<RaftTypeConfig> {
+                    meta: openraft::type_config::alias::SnapshotMetaOf::<RaftTypeConfig> {
+                        last_log_id: state.last_applied,
+                        last_membership: state.membership,
+                    },
+                    snapshot: std::io::Cursor::new(bytes.to_vec()),
+                })
+            })
+            .transpose()?;
+        if last_applied.is_none()
+            && txn.get(b"raft_vote_v2")?.is_some()
+            && metadata.get_applied_state().await.last_applied_index > 0
+        {
+            return Err(Error::Storage("legacy Raft data has no durable Raft log state; restore from a validated backup before joining the cluster".into()));
+        }
+        drop(values);
+        drop(entries);
+        drop(txn);
+
         Ok(SurrealStorage {
             tree,
             metadata,
-            state_machine: Arc::new(RwLock::new(StateMachine::default())),
-            raft_logs: Arc::new(RwLock::new(BTreeMap::new())),
-            raft_entries: Arc::new(RwLock::new(BTreeMap::new())),
-            last_purged_log_id: Arc::new(RwLock::new(None)),
-            last_membership: Arc::new(RwLock::new(default_stored_membership())),
-            current_snapshot: Arc::new(RwLock::new(None)),
+            state_machine: Arc::new(RwLock::new(StateMachine { data })),
+            raft_logs: Arc::new(RwLock::new(raft_logs)),
+            raft_entries: Arc::new(RwLock::new(raft_entries)),
+            last_purged_log_id: Arc::new(RwLock::new(last_purged)),
+            last_membership: Arc::new(RwLock::new(membership)),
+            last_applied_log_id: Arc::new(RwLock::new(last_applied)),
+            current_snapshot: Arc::new(RwLock::new(snapshot)),
             merge_executor: None,
         })
     }
@@ -214,6 +289,10 @@ impl SurrealStorage {
 
     pub async fn apply_request(&self, req: &KVRequest) -> Result<KVResponse> {
         let mut sm = self.state_machine.write().await;
+        let mut txn = self.tree.begin()?;
+        txn.set_durability(Durability::Immediate);
+        write_application_request(&mut txn, req)?;
+        txn.commit().await?;
         match req {
             KVRequest::Set { key, value } => {
                 sm.data.insert(key.clone(), value.clone());
@@ -224,6 +303,146 @@ impl SurrealStorage {
                 Ok(KVResponse::Ok)
             }
         }
+    }
+
+    pub(crate) async fn apply_raft_entry(
+        &self,
+        entry: &EntryOf<RaftTypeConfig>,
+    ) -> Result<KVResponse> {
+        let mut state = self.state_machine.write().await;
+        let mut txn = self.tree.begin()?;
+        txn.set_durability(Durability::Immediate);
+        let applied = AppliedState {
+            last_applied_index: entry.log_id.index,
+            last_applied_term: **entry.log_id.committed_leader_id(),
+        };
+        let membership = match &entry.payload {
+            openraft::EntryPayload::Membership(membership) => {
+                let stored = StoredMembershipOf::<RaftTypeConfig>::new(
+                    Some(entry.log_id),
+                    membership.clone(),
+                );
+                txn.set(b"raft_membership_v3", &postcard::to_stdvec(&stored)?)?;
+                Some(stored)
+            }
+            openraft::EntryPayload::Normal(request) => {
+                write_application_request(&mut txn, request)?;
+                None
+            }
+            openraft::EntryPayload::Blank => None,
+        };
+        txn.set(b"raft_applied", &postcard::to_stdvec(&applied)?)?;
+        txn.set(b"raft_applied_log_v3", &postcard::to_stdvec(&entry.log_id)?)?;
+        txn.commit().await?;
+        if let Some(membership) = membership {
+            *self.last_membership.write().await = membership;
+        }
+        if let openraft::EntryPayload::Normal(request) = &entry.payload {
+            match request {
+                KVRequest::Set { key, value } => {
+                    state.data.insert(key.clone(), value.clone());
+                }
+                KVRequest::Delete { key } => {
+                    state.data.remove(key);
+                }
+            }
+            self.raft_logs.write().await.insert(
+                entry.log_id.index,
+                LogEntry::new(
+                    applied.last_applied_term,
+                    entry.log_id.index,
+                    postcard::to_stdvec(request)?,
+                ),
+            );
+        }
+        *self.last_applied_log_id.write().await = Some(entry.log_id);
+        self.metadata.set_applied_cache(applied).await;
+        Ok(KVResponse::Ok)
+    }
+
+    pub(crate) async fn build_raft_snapshot(&self) -> Result<Snapshot<RaftTypeConfig>> {
+        let state = self.state_machine.read().await;
+        let snapshot = RaftStateSnapshot {
+            last_applied: *self.last_applied_log_id.read().await,
+            membership: self.last_membership.read().await.clone(),
+            data: state
+                .data
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        };
+        let bytes = postcard::to_stdvec(&snapshot)?;
+        let mut txn = self.tree.begin()?;
+        txn.set_durability(Durability::Immediate);
+        txn.set(b"raft_snapshot_v3", &bytes)?;
+        txn.commit().await?;
+        let snapshot = Snapshot::<RaftTypeConfig> {
+            meta: openraft::type_config::alias::SnapshotMetaOf::<RaftTypeConfig> {
+                last_log_id: snapshot.last_applied,
+                last_membership: snapshot.membership,
+            },
+            snapshot: std::io::Cursor::new(bytes),
+        };
+        *self.current_snapshot.write().await = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    pub(crate) async fn install_raft_snapshot(
+        &self,
+        incoming: Snapshot<RaftTypeConfig>,
+    ) -> Result<()> {
+        let snapshot: RaftStateSnapshot = postcard::from_bytes(incoming.snapshot.get_ref())?;
+        if snapshot.last_applied != incoming.meta.last_log_id
+            || snapshot.membership != incoming.meta.last_membership
+        {
+            return Err(Error::Snapshot(
+                "Raft snapshot metadata does not match its payload".into(),
+            ));
+        }
+        let mut state = self.state_machine.write().await;
+        let mut txn = self.tree.begin()?;
+        txn.set_durability(Durability::Immediate);
+        let keys = {
+            let mut keys = Vec::new();
+            let mut values = txn.range(b"app_data:", b"app_data;")?;
+            values.seek_first()?;
+            while values.valid() {
+                keys.push(values.key().user_key().to_vec());
+                values.next()?;
+            }
+            keys
+        };
+        for key in keys {
+            txn.delete(&key)?;
+        }
+        for (key, value) in &snapshot.data {
+            txn.set(format!("app_data:{key}").as_bytes(), value)?;
+        }
+        let applied = snapshot
+            .last_applied
+            .map(|last| AppliedState {
+                last_applied_index: last.index,
+                last_applied_term: **last.committed_leader_id(),
+            })
+            .unwrap_or_default();
+        txn.set(b"raft_applied", &postcard::to_stdvec(&applied)?)?;
+        if let Some(last) = snapshot.last_applied {
+            txn.set(b"raft_applied_log_v3", &postcard::to_stdvec(&last)?)?;
+        } else {
+            txn.delete(b"raft_applied_log_v3")?;
+        }
+        txn.set(
+            b"raft_membership_v3",
+            &postcard::to_stdvec(&snapshot.membership)?,
+        )?;
+        txn.set(b"raft_snapshot_v3", incoming.snapshot.get_ref())?;
+        txn.commit().await?;
+        state.data = snapshot.data.into_iter().collect();
+        *self.last_membership.write().await = snapshot.membership;
+        *self.last_applied_log_id.write().await = snapshot.last_applied;
+        self.metadata.set_applied_cache(applied).await;
+        *self.current_snapshot.write().await = Some(incoming);
+        Ok(())
     }
 
     /// Append one applied log entry for snapshot delta generation.
@@ -504,6 +723,107 @@ mod tests {
     use crate::types::DeltaMetadata;
     use serde::Serialize;
     use std::io::Cursor;
+
+    #[tokio::test]
+    async fn durable_membership_state_and_snapshot_survive_reopen() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("source");
+        let tree = Arc::new(
+            surrealkv::TreeBuilder::new()
+                .with_path(path.clone())
+                .build()?,
+        );
+        let storage = SurrealStorage::new(tree.clone()).await?;
+        assert_eq!(storage.last_membership.read().await.voter_ids().count(), 0);
+        let membership = openraft::Membership::new(
+            vec![std::collections::BTreeSet::from([7, 8])],
+            BTreeMap::from([
+                (7, openraft::BasicNode::new("127.0.0.1:50057")),
+                (8, openraft::BasicNode::new("127.0.0.1:50058")),
+            ]),
+        )?;
+        storage
+            .apply_raft_entry(&openraft::Entry {
+                log_id: openraft::LogId::new_term_index(1, 0),
+                payload: openraft::EntryPayload::Membership(membership),
+            })
+            .await?;
+        storage
+            .apply_raft_entry(&openraft::Entry {
+                log_id: openraft::LogId::new_term_index(1, 1),
+                payload: openraft::EntryPayload::Normal(KVRequest::Set {
+                    key: "binary".into(),
+                    value: vec![0, 255],
+                }),
+            })
+            .await?;
+        let snapshot = storage.build_raft_snapshot().await?;
+        storage
+            .apply_raft_entry(&openraft::Entry {
+                log_id: openraft::LogId::new_term_index(1, 2),
+                payload: openraft::EntryPayload::Normal(KVRequest::Delete {
+                    key: "binary".into(),
+                }),
+            })
+            .await?;
+        tree.close().await?;
+        drop(storage);
+        drop(tree);
+
+        let tree = Arc::new(surrealkv::TreeBuilder::new().with_path(path).build()?);
+        let storage = SurrealStorage::new(tree.clone()).await?;
+        assert_eq!(storage.read("binary").await?, None);
+        assert_eq!(storage.last_applied_log_id.read().await.unwrap().index, 2);
+        assert_eq!(
+            storage
+                .last_membership
+                .read()
+                .await
+                .voter_ids()
+                .collect::<Vec<_>>(),
+            vec![7, 8]
+        );
+        assert_eq!(
+            storage
+                .current_snapshot
+                .read()
+                .await
+                .as_ref()
+                .unwrap()
+                .meta
+                .last_log_id
+                .unwrap()
+                .index,
+            1
+        );
+
+        storage
+            .apply_request(&KVRequest::Set {
+                key: "stale".into(),
+                value: vec![9],
+            })
+            .await?;
+        storage.install_raft_snapshot(snapshot.clone()).await?;
+        assert_eq!(storage.read("binary").await?, Some(vec![0, 255]));
+        assert_eq!(storage.read("stale").await?, None);
+        let mut invalid = snapshot;
+        invalid.meta.last_log_id = Some(openraft::LogId::new_term_index(2, 9));
+        assert!(storage.install_raft_snapshot(invalid).await.is_err());
+        tree.close().await?;
+        drop(storage);
+        drop(tree);
+
+        let tree = Arc::new(
+            surrealkv::TreeBuilder::new()
+                .with_path(directory.path().join("source"))
+                .build()?,
+        );
+        let storage = SurrealStorage::new(tree.clone()).await?;
+        assert_eq!(storage.read("binary").await?, Some(vec![0, 255]));
+        assert_eq!(storage.last_applied_log_id.read().await.unwrap().index, 1);
+        tree.close().await?;
+        Ok(())
+    }
 
     #[derive(Serialize)]
     struct TestEnvelope {

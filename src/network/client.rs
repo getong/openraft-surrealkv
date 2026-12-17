@@ -273,7 +273,7 @@ impl RaftGrpcClient {
 #[derive(Clone)]
 pub struct ConnectionPool {
     /// Map of node ID to client
-    clients: Arc<Mutex<HashMap<NodeId, RaftGrpcClient>>>,
+    clients: Arc<Mutex<HashMap<NodeId, (String, RaftGrpcClient)>>>,
     /// Node address resolver (node_id -> address)
     address_resolver: Arc<dyn AddressResolver + Send + Sync>,
     config: ClientConfig,
@@ -324,15 +324,24 @@ impl ConnectionPool {
 
     /// Get or create a client for the target node.
     pub async fn get_client(&self, target: NodeId) -> Result<RaftGrpcClient> {
-        let mut clients = self.clients.lock().await;
-        if let Some(existing) = clients.get(&target).cloned() {
-            return Ok(existing);
-        }
-
         let addr = self.address_resolver.resolve(target).await?;
-        let created = RaftGrpcClient::connect(target, &addr, self.config.clone()).await?;
+        self.get_client_at(target, &addr).await
+    }
 
-        clients.insert(target, created.clone());
+    pub async fn get_client_at(&self, target: NodeId, addr: &str) -> Result<RaftGrpcClient> {
+        {
+            let clients = self.clients.lock().await;
+            if let Some((known_addr, existing)) = clients.get(&target)
+                && known_addr == addr
+            {
+                return Ok(existing.clone());
+            }
+        }
+        let created = RaftGrpcClient::connect(target, addr, self.config.clone()).await?;
+        self.clients
+            .lock()
+            .await
+            .insert(target, (addr.to_string(), created.clone()));
         Ok(created)
     }
 

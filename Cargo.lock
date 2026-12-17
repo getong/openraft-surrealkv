@@ -464,6 +464,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "chitchat"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d8f2788d4e3bdf065cf949afec8789b8e3b7912b297d2229511341b6e26111a"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "itertools",
+ "lru",
+ "rand 0.10.5",
+ "serde",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "zstd 0.14.5",
+]
+
+[[package]]
 name = "cipher"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1374,6 +1393,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lru"
+version = "0.18.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
+dependencies = [
+ "hashbrown 0.17.2",
+]
+
+[[package]]
 name = "lz4_flex"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1616,6 +1644,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bytes",
+ "chitchat",
  "clap",
  "crc-fast",
  "metrics",
@@ -2623,6 +2652,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

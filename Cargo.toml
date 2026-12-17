@@ -27,6 +27,7 @@ integration-cluster = []
 openraft = { version = "0.10.2", features = ["serde", "tracing-log"] }
 openraft-legacy = { version = "0.10.2", features = ["serde"] }
 surrealkv = "1.4.0"
+chitchat = "0.14"
 
 # --- Async Runtime & Utilities ---
 async-trait = "0.1.92"

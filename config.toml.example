@@ -71,3 +71,19 @@ enabled = true
 
 # 指标监听地址（格式：host:port）
 listen_addr = "0.0.0.0:9090"
+
+[gossip]
+# 启用后由 Leader 自动发现节点并通过 Raft 添加 learner / voter。
+# 动态集群可清空 cluster.peers，并省略 cluster.expected_voters。
+enabled = false
+cluster_id = "openraft-surrealkv"
+listen_addr = "127.0.0.1:60001"
+# 绑定 0.0.0.0 时，必须设置其他节点可达的发布地址。
+# advertise_addr = "192.168.1.10:60001"
+# raft_advertise_addr = "192.168.1.10:50051"
+seed_nodes = ["127.0.0.1:60001"]
+gossip_interval_ms = 500
+reconcile_interval_ms = 1000
+membership_timeout_ms = 10000
+# 只补足 voter，不自动减少已有 voter；额外节点保持 learner。
+target_voters = 3

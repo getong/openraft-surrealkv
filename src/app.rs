@@ -77,7 +77,9 @@ impl RaftNode {
             anyhow::bail!("raft initialize members must include current node");
         }
 
-        if let Some(raft) = &self.raft {
+        if let Some(raft) = &self.raft
+            && !raft.is_initialized().await?
+        {
             raft.initialize(members)
                 .await
                 .map_err(|e| anyhow::anyhow!("raft initialize failed: {}", e))?;
@@ -103,42 +105,20 @@ impl RaftNode {
         })
     }
 
-    /// Handle client writes through Raft with fallback to local apply.
-    ///
-    /// Tries to perform an OpenRaft `client_write` when Raft is enabled; if the call
-    /// fails with common leader/forwarding errors, falls back to applying the request
-    /// directly to the local state machine (useful for standalone mode or transient leader issues).
+    /// Commit writes through Raft, or apply locally in explicit standalone mode.
     pub async fn client_write(&self, req: KVRequest) -> anyhow::Result<KVResponse> {
         if let Some(raft) = &self.raft {
-            match raft.client_write(req.clone()).await {
-                Ok(resp) => return Ok(resp.data),
-                Err(e) => {
-                    let msg = e.to_string();
-                    let fallback_allowed = {
-                        let lower = msg.to_lowercase();
-                        lower.contains("forward")
-                            || lower.contains("leader")
-                            || lower.contains("temporarily unavailable")
-                            || lower.contains("unavailable")
-                    };
-
-                    if fallback_allowed {
-                        tracing::warn!(
-                            node_id = self.node_id,
-                            error = %msg,
-                            "raft client_write fallback triggered (strategy C)"
-                        );
-                    } else {
-                        return Err(anyhow::anyhow!("raft client_write failed: {}", msg));
-                    }
-                }
-            }
+            return raft
+                .client_write(req)
+                .await
+                .map(|response| response.data)
+                .map_err(|error| anyhow::anyhow!("raft client_write failed: {error}"));
         }
 
         self.storage
             .apply_request(&req)
             .await
-            .map_err(|e| anyhow::anyhow!("client_write fallback failed: {}", e))
+            .map_err(|e| anyhow::anyhow!("standalone client_write failed: {}", e))
     }
 
     pub fn raft_handle(&self) -> Option<openraft::Raft<RaftTypeConfig, SurrealStorage>> {

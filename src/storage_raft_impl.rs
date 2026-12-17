@@ -3,19 +3,20 @@
 //! This module is intentionally isolated from `storage.rs` so core storage logic
 //! remains readable while trait glue evolves.
 
-use crate::state::{AppliedState, VotingState};
+use crate::state::VotingState;
 use crate::storage::SurrealStorage;
-use crate::types::{KVResponse, RaftTypeConfig, Snapshot, SnapshotData};
+use crate::types::{RaftTypeConfig, Snapshot, SnapshotData};
+use openraft::OptionalSend;
 use openraft::storage::{
     IOFlushed, LogState, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine,
 };
 use openraft::type_config::alias::{
     SnapshotMetaOf as SnapshotMeta, StoredMembershipOf as StoredMembership, VoteOf as Vote,
 };
-use openraft::{EntryPayload, OptionalSend};
 use std::fmt::Debug;
 use std::io;
 use std::ops::{Bound, RangeBounds};
+use surrealkv::Durability;
 use tokio_stream::StreamExt;
 
 fn range_start<RB: RangeBounds<u64>>(range: &RB) -> u64 {
@@ -72,16 +73,7 @@ impl RaftSnapshotBuilder<RaftTypeConfig> for SurrealStorage {
     type SnapshotData = SnapshotData;
 
     async fn build_snapshot(&mut self) -> Result<Snapshot<RaftTypeConfig>, io::Error> {
-        let applied = self.metadata().get_applied_state().await;
-        let mut snap = self
-            .build_snapshot_auto(applied.last_applied_term)
-            .await
-            .map_err(io::Error::other)?;
-
-        let membership = self.last_membership.read().await.clone();
-        snap.meta.last_membership = membership;
-        *self.current_snapshot.write().await = Some(snap.clone());
-        Ok(snap)
+        self.build_raft_snapshot().await.map_err(io::Error::other)
     }
 }
 
@@ -98,15 +90,7 @@ impl RaftStateMachine<RaftTypeConfig> for SurrealStorage {
         ),
         io::Error,
     > {
-        let st = self.metadata().get_applied_state().await;
-        let last = if st.last_applied_index == 0 {
-            None
-        } else {
-            Some(openraft::LogId::new_term_index(
-                st.last_applied_term,
-                st.last_applied_index,
-            ))
-        };
+        let last = *self.last_applied_log_id.read().await;
 
         let membership = self.last_membership.read().await.clone();
         Ok((last, membership))
@@ -121,30 +105,8 @@ impl RaftStateMachine<RaftTypeConfig> for SurrealStorage {
     {
         while let Some(item) = entries.next().await {
             let (entry, responder) = item?;
-            let log_id = entry.log_id;
-            let term = **log_id.committed_leader_id();
-
-            let response = match entry.payload {
-                EntryPayload::Blank => KVResponse::Ok,
-                EntryPayload::Membership(membership) => {
-                    *self.last_membership.write().await =
-                        StoredMembership::<RaftTypeConfig>::new(Some(log_id), membership);
-                    KVResponse::Ok
-                }
-                EntryPayload::Normal(req) => {
-                    let resp = self.apply_request(&req).await.map_err(io::Error::other)?;
-                    self.append_log_entry(term, log_id.index, &req)
-                        .await
-                        .map_err(io::Error::other)?;
-                    resp
-                }
-            };
-
-            self.metadata()
-                .save_applied_state(AppliedState {
-                    last_applied_index: log_id.index,
-                    last_applied_term: term,
-                })
+            let response = self
+                .apply_raft_entry(&entry)
                 .await
                 .map_err(io::Error::other)?;
 
@@ -170,23 +132,9 @@ impl RaftStateMachine<RaftTypeConfig> for SurrealStorage {
             snapshot,
         };
 
-        self.install_snapshot_auto(incoming.clone())
+        self.install_raft_snapshot(incoming)
             .await
-            .map_err(io::Error::other)?;
-
-        if let Some(last) = &meta.last_log_id {
-            self.metadata()
-                .save_applied_state(AppliedState {
-                    last_applied_index: last.index,
-                    last_applied_term: **last.committed_leader_id(),
-                })
-                .await
-                .map_err(io::Error::other)?;
-        }
-
-        *self.last_membership.write().await = meta.last_membership.clone();
-        *self.current_snapshot.write().await = Some(incoming);
-        Ok(())
+            .map_err(io::Error::other)
     }
 
     async fn get_current_snapshot(
@@ -223,18 +171,21 @@ impl RaftLogStorage<RaftTypeConfig> for SurrealStorage {
         &mut self,
         vote: &openraft::type_config::alias::VoteOf<RaftTypeConfig>,
     ) -> Result<(), io::Error> {
-        self.metadata()
-            .save_voting_state(VotingState {
-                current_term: vote.leader_id.term,
-                voted_for: Some(vote.leader_id.voted_for),
-            })
-            .await
-            .map_err(io::Error::other)?;
-
+        let voting = VotingState {
+            current_term: vote.leader_id.term,
+            voted_for: Some(vote.leader_id.voted_for),
+        };
         let data = postcard::to_stdvec(vote).map_err(io::Error::other)?;
         let mut txn = self.tree().begin().map_err(io::Error::other)?;
+        txn.set_durability(Durability::Immediate);
+        txn.set(
+            b"raft_vote",
+            &postcard::to_stdvec(&voting).map_err(io::Error::other)?,
+        )
+        .map_err(io::Error::other)?;
         txn.set(b"raft_vote_v2", &data).map_err(io::Error::other)?;
         txn.commit().await.map_err(io::Error::other)?;
+        self.metadata().set_voting_cache(voting).await;
         Ok(())
     }
 
@@ -249,17 +200,19 @@ impl RaftLogStorage<RaftTypeConfig> for SurrealStorage {
     {
         let mut logs = self.raft_entries.write().await;
 
+        let entries: Vec<_> = entries.into_iter().collect();
+        let mut txn = self.tree().begin().map_err(io::Error::other)?;
+        txn.set_durability(Durability::Immediate);
+        for entry in &entries {
+            txn.set(
+                format!("raft_entry_v3:{:020}", entry.log_id.index).as_bytes(),
+                &postcard::to_stdvec(entry).map_err(io::Error::other)?,
+            )
+            .map_err(io::Error::other)?;
+        }
+        txn.commit().await.map_err(io::Error::other)?;
         for entry in entries {
-            let term = **entry.log_id.committed_leader_id();
-            let index = entry.log_id.index;
-
-            if let EntryPayload::Normal(ref req) = entry.payload {
-                self.append_log_entry(term, index, req)
-                    .await
-                    .map_err(io::Error::other)?;
-            }
-
-            logs.insert(index, entry);
+            logs.insert(entry.log_id.index, entry);
         }
 
         callback.io_completed(Ok(()));
@@ -271,6 +224,16 @@ impl RaftLogStorage<RaftTypeConfig> for SurrealStorage {
         last_log_id: Option<openraft::type_config::alias::LogIdOf<RaftTypeConfig>>,
     ) -> Result<(), io::Error> {
         let mut logs = self.raft_entries.write().await;
+        let mut txn = self.tree().begin().map_err(io::Error::other)?;
+        txn.set_durability(Durability::Immediate);
+        for index in logs
+            .keys()
+            .filter(|index| last_log_id.is_none_or(|last| **index > last.index))
+        {
+            txn.delete(format!("raft_entry_v3:{index:020}").as_bytes())
+                .map_err(io::Error::other)?;
+        }
+        txn.commit().await.map_err(io::Error::other)?;
         match last_log_id {
             Some(last) => logs.retain(|idx, _| *idx <= last.index),
             None => logs.clear(),
@@ -283,6 +246,18 @@ impl RaftLogStorage<RaftTypeConfig> for SurrealStorage {
         log_id: openraft::type_config::alias::LogIdOf<RaftTypeConfig>,
     ) -> Result<(), io::Error> {
         let mut logs = self.raft_entries.write().await;
+        let mut txn = self.tree().begin().map_err(io::Error::other)?;
+        txn.set_durability(Durability::Immediate);
+        for index in logs.keys().filter(|index| **index <= log_id.index) {
+            txn.delete(format!("raft_entry_v3:{index:020}").as_bytes())
+                .map_err(io::Error::other)?;
+        }
+        txn.set(
+            b"raft_purged_v3",
+            &postcard::to_stdvec(&log_id).map_err(io::Error::other)?,
+        )
+        .map_err(io::Error::other)?;
+        txn.commit().await.map_err(io::Error::other)?;
         logs.retain(|idx, _| *idx > log_id.index);
         *self.last_purged_log_id.write().await = Some(log_id);
         Ok(())
@@ -294,5 +269,81 @@ impl openraft_legacy::network_v1::SnapshotReceiverFactory<RaftTypeConfig> for Su
 
     async fn begin_receiving_snapshot(&mut self) -> Result<Self::SnapshotReceiver, io::Error> {
         Ok(std::io::Cursor::new(Vec::new()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::KVRequest;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn uncommitted_logs_and_truncation_survive_restart_without_applying() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let tree = Arc::new(
+            surrealkv::TreeBuilder::new()
+                .with_path(directory.path().join("kv"))
+                .build()?,
+        );
+        let mut storage = SurrealStorage::new(tree.clone()).await?;
+        let entries = (0..3)
+            .map(|index| openraft::Entry {
+                log_id: openraft::LogId::new_term_index(1, index),
+                payload: openraft::EntryPayload::Normal(KVRequest::Set {
+                    key: format!("uncommitted-{index}"),
+                    value: vec![255],
+                }),
+            })
+            .collect::<Vec<_>>();
+        storage.append(entries.clone(), IOFlushed::noop()).await?;
+        assert_eq!(
+            storage
+                .metadata()
+                .get_applied_state()
+                .await
+                .last_applied_index,
+            0
+        );
+        assert_eq!(storage.read("uncommitted-2").await?, None);
+        let vote = Vote::<RaftTypeConfig>::new(2, 7);
+        storage.save_vote(&vote).await?;
+        storage.truncate_after(Some(entries[1].log_id)).await?;
+        tree.close().await?;
+        drop(storage);
+        drop(tree);
+
+        let tree = Arc::new(
+            surrealkv::TreeBuilder::new()
+                .with_path(directory.path().join("kv"))
+                .build()?,
+        );
+        let mut storage = SurrealStorage::new(tree.clone()).await?;
+        assert_eq!(
+            RaftLogReader::try_get_log_entries(&mut storage, 0..3).await?,
+            entries[..2]
+        );
+        assert_eq!(storage.read_vote().await?, Some(vote));
+        assert_eq!(storage.applied_state().await?.0, None);
+        assert_eq!(storage.read("uncommitted-1").await?, None);
+        storage.truncate_after(None).await?;
+        tree.close().await?;
+        drop(storage);
+        drop(tree);
+
+        let tree = Arc::new(
+            surrealkv::TreeBuilder::new()
+                .with_path(directory.path().join("kv"))
+                .build()?,
+        );
+        let mut storage = SurrealStorage::new(tree.clone()).await?;
+        assert!(
+            RaftLogReader::try_get_log_entries(&mut storage, 0..3)
+                .await?
+                .is_empty()
+        );
+        tree.close().await?;
+        Ok(())
     }
 }

@@ -114,7 +114,7 @@ pub async fn put_key(
         raft_node
             .client_write(req)
             .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+            .map_err(|e| AppError::Unavailable(e.to_string()))?;
     } else {
         state
             .storage
@@ -139,7 +139,7 @@ pub async fn delete_key(
         raft_node
             .client_write(req)
             .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+            .map_err(|e| AppError::Unavailable(e.to_string()))?;
     } else {
         state
             .storage
@@ -216,6 +216,7 @@ pub async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
 pub enum AppError {
     NotFound(String),
     Internal(String),
+    Unavailable(String),
 }
 
 impl IntoResponse for AppError {
@@ -223,6 +224,7 @@ impl IntoResponse for AppError {
         let (status, message) = match self {
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             AppError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+            AppError::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
         };
 
         (status, Json(ErrorResponse { error: message })).into_response()

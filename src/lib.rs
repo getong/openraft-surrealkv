@@ -65,6 +65,7 @@ pub mod proto;
 pub mod api;
 pub mod app;
 pub mod config;
+pub mod discovery;
 pub mod shutdown;
 
 // Re-export commonly used types.

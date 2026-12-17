@@ -1,15 +1,16 @@
 use openraft_surrealkv::api::HttpServer;
 use openraft_surrealkv::app::RaftNode;
 use openraft_surrealkv::config::Config;
+use openraft_surrealkv::discovery::DiscoveryRuntime;
 use openraft_surrealkv::merge::DeltaMergePolicy;
 use openraft_surrealkv::metrics::{AppMetrics, init_prometheus_recorder};
 use openraft_surrealkv::network::GrpcRaftNetworkFactory;
+use openraft_surrealkv::network::client::{AddressResolver, StaticAddressResolver};
 use openraft_surrealkv::network::server::{
     ServerConfig as RaftServerConfig, start_server_with_shutdown,
 };
 use openraft_surrealkv::shutdown::ShutdownSignal;
 use openraft_surrealkv::storage::SurrealStorage;
-use std::collections::HashMap;
 use std::sync::Arc;
 use surrealkv::TreeBuilder;
 use tracing::{error, info};
@@ -67,24 +68,18 @@ async fn main() -> anyhow::Result<()> {
 
     // Startup phase: initialize Raft runtime and network wiring.
     info!("Creating Raft node (Phase 5.2)...");
-    let network_factory = Arc::new(GrpcRaftNetworkFactory::new(Arc::new(
-        StaticAddressResolver::new(config.resolver_addresses()),
-    )));
-
-    let raft_node = match RaftNode::new(&config, storage.clone(), network_factory).await {
-        Ok(node) => {
-            info!("Raft node created successfully");
-            app_metrics.raft.record_state("running");
-            Arc::new(node)
-        }
-        Err(e) => {
-            error!("Failed to create Raft node: {}", e);
-            error!("Continuing without Raft (will use storage directly)");
-            app_metrics.raft.record_state("standalone");
-            // Continue startup while HTTP handlers read/write storage directly.
-            Arc::new(RaftNode::new_standalone(&config, storage.clone()).await?)
-        }
+    let mut discovery_runtime = if config.gossip.enabled {
+        Some(DiscoveryRuntime::start(&config).await?)
+    } else {
+        None
     };
+    let resolver: Arc<dyn AddressResolver + Send + Sync> = match &discovery_runtime {
+        Some(runtime) => runtime.discovery.clone(),
+        None => Arc::new(StaticAddressResolver::new(config.resolver_addresses())),
+    };
+    let network_factory = Arc::new(GrpcRaftNetworkFactory::new(resolver));
+    let raft_node = Arc::new(RaftNode::new(&config, storage.clone(), network_factory).await?);
+    app_metrics.raft.record_state("running");
 
     let shutdown_signal = ShutdownSignal::new();
 
@@ -107,9 +102,7 @@ async fn main() -> anyhow::Result<()> {
             "Bootstrapping raft cluster membership"
         );
 
-        if let Err(e) = raft_node.initialize_cluster(members).await {
-            tracing::warn!(error = %e, "raft bootstrap initialize skipped");
-        }
+        raft_node.initialize_cluster(members).await?;
     }
 
     // Startup phase: launch external service endpoints.
@@ -142,12 +135,15 @@ async fn main() -> anyhow::Result<()> {
 
     let mut http_server_handle = None;
     if config.http.enabled {
-        let http_server = HttpServer::with_raft(
+        let mut http_server = HttpServer::with_raft(
             storage.clone(),
             raft_node.clone(),
             config.node.node_id,
             config.http.port,
         );
+        if let Some(runtime) = &discovery_runtime {
+            http_server = http_server.with_discovery(runtime.discovery.clone(), raft_node.clone());
+        }
 
         let addr = format!("0.0.0.0:{}", config.http.port);
         info!(addr = %addr, "Starting HTTP API server");
@@ -157,6 +153,10 @@ async fn main() -> anyhow::Result<()> {
                 error!(error = %e, "HTTP server failed");
             }
         }));
+    }
+
+    if let Some(runtime) = &mut discovery_runtime {
+        runtime.start_reconciler(raft_node.clone())?;
     }
 
     // Operations phase: publish startup diagnostics.
@@ -181,9 +181,22 @@ async fn main() -> anyhow::Result<()> {
 
     // Operations phase: wait for termination signal.
     info!("Waiting for Ctrl+C");
-    tokio::signal::ctrl_c().await?;
+    let service_result = tokio::select! {
+        result = tokio::signal::ctrl_c() => result.map_err(anyhow::Error::from),
+        result = async {
+            match &discovery_runtime {
+                Some(runtime) => runtime.terminated().await,
+                None => std::future::pending().await,
+            }
+        } => Err(anyhow::anyhow!("gossip service stopped unexpectedly: {result:?}")),
+    };
     shutdown_signal.shutdown();
     info!("Shutdown signal received, stopping services");
+    if let Some(runtime) = discovery_runtime.take()
+        && let Err(error) = runtime.shutdown().await
+    {
+        error!(%error, "Gossip shutdown failed");
+    }
 
     // Shutdown phase: stop external services and local runtime.
     if let Some(tx) = raft_shutdown_tx {
@@ -204,11 +217,12 @@ async fn main() -> anyhow::Result<()> {
     if let Err(e) = raft_node.shutdown().await {
         error!(error = %e, "Raft shutdown failed");
     }
+    storage.tree().close().await?;
 
     info!("Shutting down gracefully...");
     // TODO: coordinate HTTP and Raft task shutdown with bounded drain/flush deadlines.
 
-    Ok(())
+    service_result
 }
 
 /// Initialize logging subsystem.
@@ -230,30 +244,4 @@ fn init_logging(config: &Config) -> anyhow::Result<()> {
     }
 
     Ok(())
-}
-
-/// Static address resolver loaded from config.
-struct StaticAddressResolver {
-    addresses: HashMap<u64, String>,
-}
-
-impl StaticAddressResolver {
-    fn new(addresses: HashMap<u64, String>) -> Self {
-        Self { addresses }
-    }
-}
-
-#[async_trait::async_trait]
-impl openraft_surrealkv::network::client::AddressResolver for StaticAddressResolver {
-    async fn resolve(
-        &self,
-        node_id: u64,
-    ) -> anyhow::Result<String, openraft_surrealkv::error::Error> {
-        self.addresses.get(&node_id).cloned().ok_or_else(|| {
-            openraft_surrealkv::error::Error::Network(format!(
-                "no address found for node {}",
-                node_id
-            ))
-        })
-    }
 }

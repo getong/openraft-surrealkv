@@ -76,6 +76,70 @@ Multi-node:
 3. Keep `cluster.expected_voters` consistent across all nodes.
 4. Ensure all peer addresses are reachable.
 
+## Gossip discovery and horizontal replica scaling
+
+Storage remains **SurrealKV**, rather than a full SurrealDB server or SQL endpoint.
+The cluster combines chitchat UDP discovery, OpenRaft gRPC replication and membership changes,
+and a persistent SurrealKV store per node.
+
+```bash
+bash scripts/start_gossip_cluster.sh 3
+curl http://127.0.0.1:8080/cluster
+```
+
+Add a fourth node from another terminal without restarting the cluster:
+
+```bash
+target/debug/openraft-surrealkv \
+  --node-id 4 --listen-addr 127.0.0.1:50054 --http-port 8083 \
+  --data-dir data/gossip/node_4 \
+  --gossip --cluster-id local-gossip \
+  --gossip-listen-addr 127.0.0.1:60004 \
+  --gossip-seeds 127.0.0.1:60001,127.0.0.1:60002 \
+  --target-voters 3
+```
+
+Use one bootstrap node only when creating the cluster. Joining nodes must leave bootstrap disabled.
+Seeds alone never initialize a Raft cluster. Each node needs a unique ID, persistent data directory,
+and matching `cluster_id` and `target_voters`. Dynamic discovery needs no static `cluster.peers`;
+`cluster.expected_voters` continues to validate the static bootstrap list only.
+
+The Leader serially adds discovered nodes as learners, waits for replication, and promotes them
+until `target_voters` (default 3) is reached. Additional nodes remain replicated learners for local reads.
+Reconciliation resumes after Leader changes. Membership operations time out and retry.
+Gossip failure detection never removes voters or reduces quorum. Lowering the target does not demote
+existing voters; permanent retirement requires an explicit Raft membership management procedure.
+Restart nodes with their original IDs, data directories and advertised addresses. Bootstrap skips
+initialization on existing Raft data; gossip generations persist and increase across restarts.
+
+Votes, complete Raft entries, applied positions and membership are durable. Application mutations
+and their applied positions commit in one transaction. OpenRaft uses transferable full application
+snapshots with membership to catch up replicas after log purging; the explicit checkpoint/delta/merge
+utilities remain available. Legacy Raft directories without complete durable state are rejected;
+restore a validated backup into a separate directory before joining instead of treating legacy data
+as a safe Raft restart.
+
+`GET /cluster` reports the Leader, advertised Raft/HTTP addresses, gossip liveness and local effective
+Raft membership (`joined` and `voter`). Membership observations can briefly lag. Send writes to the
+Leader's HTTP endpoint; rejected Raft writes return HTTP 503 and never apply directly to local storage.
+A timeout can have an uncertain outcome. Local `GET /kv/{key}` reads may be stale; they are not
+linearizable. `/ready` remains a process/storage probe, rather than proof of cluster membership.
+
+For multiple hosts, expose UDP gossip and TCP gRPC/HTTP ports. When binding wildcard addresses,
+set `--gossip-advertise-addr` and `--raft-advertise-addr` to reachable `IP:port` addresses.
+Seed addresses may use DNS names. HTTP advertisements reuse the Raft IP and local HTTP port;
+clients behind NAT or reverse proxies must configure the external HTTP endpoint separately.
+See `[gossip]` in `config.toml.example` for configuration and interval settings.
+Use a trusted network: cluster IDs provide logical isolation, not authentication.
+
+This scales replicas and eventual-consistency reads. A single Raft group fully replicates data;
+write throughput and total storage capacity do not grow linearly with the node count.
+Sharding write load or total capacity requires multiple Raft groups and a separate routing layer.
+
+```bash
+cargo test --features integration-cluster --test gossip_cluster
+```
+
 ## Test
 
 Regular tests:

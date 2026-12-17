@@ -1,6 +1,7 @@
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 /// Define configuration for the OpenRaft-SurrealKV distributed KV service.
@@ -11,6 +12,8 @@ pub struct Config {
     pub raft: RaftConfig,
     #[serde(default)]
     pub cluster: ClusterConfig,
+    #[serde(default)]
+    pub gossip: GossipConfig,
     pub snapshot: SnapshotConfig,
     pub storage: StorageConfig,
     pub logging: LoggingConfig,
@@ -105,6 +108,40 @@ pub struct PeerConfig {
     pub addr: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GossipConfig {
+    pub enabled: bool,
+    pub cluster_id: String,
+    pub listen_addr: SocketAddr,
+    pub advertise_addr: Option<SocketAddr>,
+    pub raft_advertise_addr: Option<String>,
+    pub seed_nodes: Vec<String>,
+    pub gossip_interval_ms: u64,
+    pub reconcile_interval_ms: u64,
+    pub membership_timeout_ms: u64,
+    pub target_voters: usize,
+}
+
+impl Default for GossipConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cluster_id: "openraft-surrealkv".to_string(),
+            listen_addr: "127.0.0.1:60001"
+                .parse()
+                .expect("valid default gossip address"),
+            advertise_addr: None,
+            raft_advertise_addr: None,
+            seed_nodes: Vec::new(),
+            gossip_interval_ms: 500,
+            reconcile_interval_ms: 1000,
+            membership_timeout_ms: 10_000,
+            target_voters: 3,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -123,6 +160,7 @@ impl Default for Config {
                 max_payload_entries: 300,
             },
             cluster: ClusterConfig::default(),
+            gossip: GossipConfig::default(),
             snapshot: SnapshotConfig {
                 checkpoint_interval_secs: 3600,
                 max_delta_chain: 5,
@@ -173,6 +211,30 @@ pub struct CliArgs {
     #[arg(long, env = "LOG_LEVEL")]
     pub log_level: Option<String>,
 
+    #[arg(long, env = "CLUSTER_BOOTSTRAP", num_args = 0..=1, default_missing_value = "true")]
+    pub bootstrap: Option<bool>,
+
+    #[arg(long, env = "GOSSIP_ENABLED", num_args = 0..=1, default_missing_value = "true")]
+    pub gossip: Option<bool>,
+
+    #[arg(long, env = "CLUSTER_ID")]
+    pub cluster_id: Option<String>,
+
+    #[arg(long, env = "GOSSIP_LISTEN_ADDR")]
+    pub gossip_listen_addr: Option<SocketAddr>,
+
+    #[arg(long, env = "GOSSIP_ADVERTISE_ADDR")]
+    pub gossip_advertise_addr: Option<SocketAddr>,
+
+    #[arg(long, env = "RAFT_ADVERTISE_ADDR")]
+    pub raft_advertise_addr: Option<String>,
+
+    #[arg(long, env = "GOSSIP_SEEDS", value_delimiter = ',')]
+    pub gossip_seeds: Option<Vec<String>>,
+
+    #[arg(long, env = "TARGET_VOTERS")]
+    pub target_voters: Option<usize>,
+
     /// Print version information and exit.
     #[arg(short = 'v', long)]
     pub version: bool,
@@ -214,6 +276,30 @@ impl Config {
         if let Some(log_level) = args.log_level {
             config.logging.level = log_level;
         }
+        if let Some(bootstrap) = args.bootstrap {
+            config.cluster.bootstrap = bootstrap;
+        }
+        if let Some(enabled) = args.gossip {
+            config.gossip.enabled = enabled;
+        }
+        if let Some(cluster_id) = args.cluster_id {
+            config.gossip.cluster_id = cluster_id;
+        }
+        if let Some(addr) = args.gossip_listen_addr {
+            config.gossip.listen_addr = addr;
+        }
+        if let Some(addr) = args.gossip_advertise_addr {
+            config.gossip.advertise_addr = Some(addr);
+        }
+        if let Some(addr) = args.raft_advertise_addr {
+            config.gossip.raft_advertise_addr = Some(addr);
+        }
+        if let Some(seeds) = args.gossip_seeds {
+            config.gossip.seed_nodes = seeds;
+        }
+        if let Some(target) = args.target_voters {
+            config.gossip.target_voters = target;
+        }
 
         // 3. Validate final config.
         config.validate()?;
@@ -222,7 +308,7 @@ impl Config {
     }
 
     /// Validate configuration values.
-    fn validate(&self) -> anyhow::Result<()> {
+    pub fn validate(&self) -> anyhow::Result<()> {
         if self.node.node_id == 0 {
             anyhow::bail!("node_id must be greater than 0");
         }
@@ -239,6 +325,45 @@ impl Config {
             anyhow::bail!("HTTP port cannot be 0 when HTTP is enabled");
         }
 
+        if self.gossip.enabled {
+            if self.gossip.cluster_id.trim().is_empty() {
+                anyhow::bail!("gossip.cluster_id cannot be empty");
+            }
+            if self.gossip.target_voters == 0
+                || self.gossip.gossip_interval_ms == 0
+                || self.gossip.reconcile_interval_ms == 0
+                || self.gossip.membership_timeout_ms == 0
+            {
+                anyhow::bail!("gossip voter count and intervals must be greater than zero");
+            }
+            let advertise = self
+                .gossip
+                .advertise_addr
+                .unwrap_or(self.gossip.listen_addr);
+            if self.gossip.listen_addr.port() == 0
+                || advertise.port() == 0
+                || advertise.ip().is_unspecified()
+                || advertise.ip().is_multicast()
+            {
+                anyhow::bail!("gossip requires a nonzero port and a concrete advertise IP");
+            }
+            let raft_addr: SocketAddr = self.raft_advertise_addr().parse()?;
+            if raft_addr.port() == 0
+                || raft_addr.ip().is_unspecified()
+                || raft_addr.ip().is_multicast()
+            {
+                anyhow::bail!("gossip requires a concrete raft_advertise_addr with a nonzero port");
+            }
+            for seed in &self.gossip.seed_nodes {
+                let valid = seed.rsplit_once(':').is_some_and(|(host, port)| {
+                    !host.trim().is_empty() && port.parse::<u16>().is_ok_and(|port| port > 0)
+                });
+                if !valid {
+                    anyhow::bail!("invalid gossip seed address: {seed}");
+                }
+            }
+        }
+
         let mut seen_node_ids = HashSet::new();
         let mut seen_addrs = HashSet::new();
         for p in &self.cluster.peers {
@@ -251,7 +376,7 @@ impl Config {
             if p.node_id == self.node.node_id {
                 anyhow::bail!("cluster.peers must not include current node_id");
             }
-            if p.addr == self.node.listen_addr {
+            if p.addr == self.node.listen_addr || p.addr == self.raft_advertise_addr() {
                 anyhow::bail!("cluster.peers must not reuse current node listen_addr");
             }
             if !seen_node_ids.insert(p.node_id) {
@@ -285,7 +410,7 @@ impl Config {
         let mut out = BTreeMap::new();
         out.insert(
             self.node.node_id,
-            openraft::BasicNode::new(&self.node.listen_addr),
+            openraft::BasicNode::new(self.raft_advertise_addr()),
         );
         for p in &self.cluster.peers {
             out.insert(p.node_id, openraft::BasicNode::new(&p.addr));
@@ -296,11 +421,18 @@ impl Config {
     /// Build the address map for the network resolver (self + peers).
     pub fn resolver_addresses(&self) -> HashMap<u64, String> {
         let mut out = HashMap::new();
-        out.insert(self.node.node_id, self.node.listen_addr.clone());
+        out.insert(self.node.node_id, self.raft_advertise_addr().to_string());
         for p in &self.cluster.peers {
             out.insert(p.node_id, p.addr.clone());
         }
         out
+    }
+
+    pub fn raft_advertise_addr(&self) -> &str {
+        self.gossip
+            .raft_advertise_addr
+            .as_deref()
+            .unwrap_or(&self.node.listen_addr)
     }
 
     /// Create the data directory if it does not exist.
@@ -342,6 +474,52 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_gossip_defaults_preserve_static_configs() -> anyhow::Result<()> {
+        let mut encoded = toml::Value::try_from(Config::default())?;
+        encoded.as_table_mut().unwrap().remove("gossip");
+        let decoded: Config = encoded.try_into()?;
+        assert!(!decoded.gossip.enabled);
+        decoded.validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_gossip_requires_concrete_advertised_addresses() {
+        let mut config = Config::default();
+        config.gossip.enabled = true;
+        config.gossip.listen_addr = "0.0.0.0:60001".parse().unwrap();
+        assert!(config.validate().is_err());
+        config.gossip.advertise_addr = Some("192.0.2.1:60001".parse().unwrap());
+        config.node.listen_addr = "0.0.0.0:50051".into();
+        assert!(config.validate().is_err());
+        config.gossip.raft_advertise_addr = Some("192.0.2.1:50051".into());
+        assert!(config.validate().is_ok());
+        assert_eq!(config.cluster_members()[&1].addr, "192.0.2.1:50051");
+    }
+
+    #[test]
+    fn test_gossip_rejects_zero_settings_and_bad_seeds() {
+        let mut config = Config::default();
+        config.gossip.enabled = true;
+        for setting in ["voters", "gossip", "reconcile", "timeout"] {
+            let mut invalid = config.clone();
+            match setting {
+                "voters" => invalid.gossip.target_voters = 0,
+                "gossip" => invalid.gossip.gossip_interval_ms = 0,
+                "reconcile" => invalid.gossip.reconcile_interval_ms = 0,
+                _ => invalid.gossip.membership_timeout_ms = 0,
+            }
+            assert!(invalid.validate().is_err(), "{setting}");
+        }
+        for seed in ["", "localhost", "localhost:0", "localhost:65536"] {
+            config.gossip.seed_nodes = vec![seed.into()];
+            assert!(config.validate().is_err(), "{seed}");
+        }
+        config.gossip.seed_nodes = vec!["seed.example:60001".into(), "[::1]:60001".into()];
+        assert!(config.validate().is_ok());
+    }
 
     #[test]
     fn test_default_config() {
