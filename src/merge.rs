@@ -6,23 +6,23 @@
 //! - stale file and directory cleanup (`cleanup`)
 
 pub mod cleanup {
-    include!("merge/cleanup.rs");
+  include!("merge/cleanup.rs");
 }
 
 pub mod executor {
-    include!("merge/executor.rs");
+  include!("merge/executor.rs");
 }
 
 pub mod policy {
-    include!("merge/policy.rs");
+  include!("merge/policy.rs");
 }
 
 pub mod error_codes {
-    include!("merge/error_codes.rs");
+  include!("merge/error_codes.rs");
 }
 
 pub mod checkpoint_backend {
-    include!("merge/checkpoint_backend.rs");
+  include!("merge/checkpoint_backend.rs");
 }
 
 pub use checkpoint_backend::CheckpointMergeBackend;

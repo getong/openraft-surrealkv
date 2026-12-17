@@ -13,10 +13,10 @@
 //! (e.g., `target/debug/build/openraft-surrealkv-<hash>/out/raft.rs`).
 
 pub mod raft {
-    // Include the generated code from OUT_DIR.
-    // This avoids modifying the source tree during build, which fixes
-    // "Source directory was modified by build.rs during cargo publish" errors.
-    include!(concat!(env!("OUT_DIR"), "/raft.rs"));
+  // Include the generated code from OUT_DIR.
+  // This avoids modifying the source tree during build, which fixes
+  // "Source directory was modified by build.rs during cargo publish" errors.
+  include!(concat!(env!("OUT_DIR"), "/raft.rs"));
 }
 
 pub use raft::*;

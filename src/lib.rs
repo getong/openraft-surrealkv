@@ -69,17 +69,16 @@ pub mod discovery;
 pub mod shutdown;
 
 // Re-export commonly used types.
-pub use error::{RaftError, Result};
-pub use raft_adapter::RaftConfig;
-pub use types::{
-    DeltaEntry, DeltaMetadata, KVRequest, KVResponse, NodeId, RaftTypeConfig, SnapshotData,
-    SnapshotFormat,
-};
-
 // Re-export runtime entry points.
 pub use app::RaftNode;
 pub use config::Config;
+pub use error::{RaftError, Result};
+pub use raft_adapter::RaftConfig;
 pub use shutdown::ShutdownSignal;
+pub use types::{
+  DeltaEntry, DeltaMetadata, KVRequest, KVResponse, NodeId, RaftTypeConfig, SnapshotData,
+  SnapshotFormat,
+};
 
 /// Expose crate version from Cargo metadata.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
