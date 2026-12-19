@@ -11,7 +11,12 @@ homepage = "https://houseme.github.io/openraft-surrealkv"
 readme = "README.md"
 description = "A simple key-value store built on top of OpenRaft, designed for learning and experimentation with Raft consensus algorithm."
 keywords = ["raft", "surrealkv", "consensus", "openraft", "distributed-systems"]
-categories = ["algorithms", "asynchronous", "data-structures", "database-implementations"]
+categories = [
+  "algorithms",
+  "asynchronous",
+  "data-structures",
+  "database-implementations",
+]
 build = "build.rs"
 
 # Use the version 3 feature resolver for better feature unification in workspace
@@ -26,7 +31,22 @@ integration-cluster = []
 # --- Core Raft & Storage ---
 openraft = { version = "0.10.2", features = ["serde", "tracing-log"] }
 surrealkv = "1.4.0"
-chitchat = "0.14"
+libp2p = { version = "0.57.1", default-features = false, features = [
+  "tokio",
+  "tcp",
+  "dns",
+  "noise",
+  "yamux",
+  "kad",
+  "request-response",
+  "json",
+  "identify",
+  "mdns",
+  "macros",
+  "ed25519",
+] }
+futures = "0.3"
+sha2 = "0.10"
 
 # --- Async Runtime & Utilities ---
 async-trait = "0.1.92"
@@ -44,12 +64,20 @@ bytes = { version = "1.12.2", features = ["serde"] }
 
 # --- RPC (gRPC) ---
 prost = "0.14"
-tonic = { version = "0.14.11", features = ["transport", "server", "tls-aws-lc"] }
+tonic = { version = "0.14.11", features = [
+  "transport",
+  "server",
+  "tls-aws-lc",
+] }
 tonic-prost = "0.14.11"
 
 # --- Web Server (HTTP) ---
 axum = "0.8.9"
-tower-http = { version = "0.7.1", features = ["trace", "cors", "compression-full"] }
+tower-http = { version = "0.7.1", features = [
+  "trace",
+  "cors",
+  "compression-full",
+] }
 
 # --- Observability (Logging & Metrics) ---
 tracing = "0.1"

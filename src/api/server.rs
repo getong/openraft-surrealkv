@@ -2,8 +2,10 @@ use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
   Router,
+  extract::Query,
   routing::{delete, get, post},
 };
+use serde::Deserialize;
 use tower_http::{
   cors::CorsLayer,
   trace::{DefaultMakeSpan, TraceLayer},
@@ -27,8 +29,32 @@ pub struct HttpServer {
   addr: SocketAddr,
 }
 
+#[derive(Deserialize)]
+struct KeyQuery {
+  key: String,
+}
+
 impl HttpServer {
   pub fn with_discovery(mut self, discovery: Arc<Discovery>, node: Arc<RaftNode>) -> Self {
+    let key_discovery = discovery.clone();
+    self.app = self.app.route(
+      "/cluster/keys",
+      get(move |Query(query): Query<KeyQuery>| {
+        let discovery = key_discovery.clone();
+        async move {
+          discovery
+            .find_key(&query.key)
+            .await
+            .map(axum::Json)
+            .map_err(|error| {
+              (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                error.to_string(),
+              )
+            })
+        }
+      }),
+    );
     self.app = self.app.route(
       "/cluster",
       get(move || {

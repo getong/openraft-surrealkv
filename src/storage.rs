@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use openraft::type_config::alias::{EntryOf, LogIdOf, StoredMembershipOf};
 use serde::{Deserialize, Serialize};
 use surrealkv::{Durability, LSMIterator, Tree};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, broadcast};
 use tracing::{error, warn};
 
 use crate::{
@@ -73,6 +73,14 @@ pub struct SurrealStorage {
   pub(crate) last_applied_log_id: Arc<RwLock<Option<LogIdOf<RaftTypeConfig>>>>,
   pub(crate) current_snapshot: Arc<RwLock<Option<Snapshot<RaftTypeConfig>>>>,
   merge_executor: Option<Arc<MergeExecutor>>,
+  key_changes: broadcast::Sender<KeyChange>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum KeyChange {
+  Set(String),
+  Delete(String),
+  Reset,
 }
 
 /// In-memory state machine that stores application data
@@ -182,6 +190,7 @@ impl SurrealStorage {
       last_applied_log_id: Arc::new(RwLock::new(last_applied)),
       current_snapshot: Arc::new(RwLock::new(snapshot)),
       merge_executor: None,
+      key_changes: broadcast::channel(1024).0,
     })
   }
 
@@ -292,6 +301,41 @@ impl SurrealStorage {
     Ok(sm.data.get(key).cloned())
   }
 
+  pub(crate) fn subscribe_key_changes(&self) -> broadcast::Receiver<KeyChange> {
+    self.key_changes.subscribe()
+  }
+
+  pub(crate) async fn application_keys(&self) -> Vec<String> {
+    self
+      .state_machine
+      .read()
+      .await
+      .data
+      .keys()
+      .cloned()
+      .collect()
+  }
+
+  pub(crate) async fn key_index_state(&self, key: &str) -> (bool, u64) {
+    let state = self.state_machine.read().await;
+    let applied = self.last_applied_log_id.read().await;
+    (
+      state.data.contains_key(key),
+      applied.map(|log| log.index).unwrap_or(0),
+    )
+  }
+
+  fn notify_key_change(&self, request: &KVRequest) {
+    if self.key_changes.receiver_count() == 0 {
+      return;
+    }
+    let change = match request {
+      KVRequest::Set { key, .. } => KeyChange::Set(key.clone()),
+      KVRequest::Delete { key } => KeyChange::Delete(key.clone()),
+    };
+    let _ = self.key_changes.send(change);
+  }
+
   pub async fn apply_request(&self, req: &KVRequest) -> Result<KVResponse> {
     let mut sm = self.state_machine.write().await;
     let mut txn = self.tree.begin()?;
@@ -301,13 +345,13 @@ impl SurrealStorage {
     match req {
       KVRequest::Set { key, value } => {
         sm.data.insert(key.clone(), value.clone());
-        Ok(KVResponse::Ok)
       }
       KVRequest::Delete { key } => {
         sm.data.remove(key);
-        Ok(KVResponse::Ok)
       }
     }
+    self.notify_key_change(req);
+    Ok(KVResponse::Ok)
   }
 
   pub(crate) async fn apply_raft_entry(
@@ -360,6 +404,9 @@ impl SurrealStorage {
     }
     *self.last_applied_log_id.write().await = Some(entry.log_id);
     self.metadata.set_applied_cache(applied).await;
+    if let openraft::EntryPayload::Normal(request) = &entry.payload {
+      self.notify_key_change(request);
+    }
     Ok(KVResponse::Ok)
   }
 
@@ -445,6 +492,7 @@ impl SurrealStorage {
     *self.last_applied_log_id.write().await = snapshot.last_applied;
     self.metadata.set_applied_cache(applied).await;
     *self.current_snapshot.write().await = Some(incoming);
+    let _ = self.key_changes.send(KeyChange::Reset);
     Ok(())
   }
 

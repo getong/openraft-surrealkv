@@ -7,22 +7,23 @@ use std::{
 };
 
 use anyhow::Context;
-use chitchat::{
-  Chitchat, ChitchatConfig, ChitchatHandle, ChitchatId, ProtocolVersion, spawn_chitchat,
-  transport::UdpTransport,
-};
+use libp2p::PeerId;
 use openraft::rt::WatchReceiver;
 use serde::{Deserialize, Serialize};
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::{sync::RwLock, task::JoinHandle};
 
 use crate::{
   app::RaftNode,
-  config::{Config, GossipConfig},
+  config::{Config, P2pConfig},
   error::Error,
   network::client::AddressResolver,
+  storage::SurrealStorage,
 };
 
-const MEMBER_KEY: &str = "openraft-surrealkv/member/v1";
+mod dht;
+mod transport;
+
+pub(crate) use transport::parse_seed;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Member {
@@ -37,7 +38,8 @@ pub struct MemberStatus {
   pub node_id: u64,
   pub raft_addr: String,
   pub http_addr: Option<String>,
-  pub gossip_live: bool,
+  pub peer_id: Option<String>,
+  pub p2p_live: bool,
   pub joined: bool,
   pub voter: bool,
 }
@@ -51,64 +53,63 @@ pub struct ClusterStatus {
   pub members: Vec<MemberStatus>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyProvider {
+  pub node_id: u64,
+  pub peer_id: String,
+  pub raft_addr: String,
+  pub http_addr: Option<String>,
+  pub applied_index: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KeyLookup {
+  pub key: String,
+  pub providers: Vec<KeyProvider>,
+  pub complete: bool,
+}
+
 pub struct Discovery {
-  chitchat: Arc<Mutex<Chitchat>>,
-  config: GossipConfig,
+  local: Member,
+  live: transport::LiveMembers,
+  peer_id: PeerId,
+  config: P2pConfig,
   static_addresses: HashMap<u64, String>,
+  dht: dht::Client,
 }
 
 impl Discovery {
+  pub async fn index_storage(&self, storage: Arc<SurrealStorage>) -> anyhow::Result<()> {
+    self.dht.index_storage(storage).await
+  }
+
+  pub async fn find_key(&self, key: &str) -> anyhow::Result<KeyLookup> {
+    self.dht.find_key(key).await
+  }
+
   pub async fn members(&self) -> anyhow::Result<BTreeMap<u64, Member>> {
-    let chitchat = self.chitchat.lock().await;
-    let mut members = BTreeMap::new();
-    let mut incarnations = BTreeMap::<u64, &ChitchatId>::new();
-    for id in chitchat.live_nodes() {
-      let Some(encoded) = chitchat
-        .node_state(id)
-        .and_then(|state| state.get(MEMBER_KEY))
-      else {
-        continue;
-      };
-      let Ok(member) = serde_json::from_str::<Member>(encoded) else {
-        continue;
-      };
-      let valid_addr = member.raft_addr.parse::<SocketAddr>().is_ok_and(|addr| {
-        addr.port() > 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast()
-      });
-      if member.node_id == 0
-        || id.node_id.parse::<u64>().ok() != Some(member.node_id)
-        || !valid_addr
-      {
-        continue;
+    let live = self.live.read().await;
+    let mut members = BTreeMap::from([(self.local.node_id, self.local.clone())]);
+    for record in live.values() {
+      let member = &record.member;
+      if members.insert(member.node_id, member.clone()).is_some() {
+        anyhow::bail!("duplicate live Raft node ID in libp2p: {}", member.node_id);
       }
-      if member.target_voters != self.config.target_voters {
-        tracing::warn!(
-          node_id = member.node_id,
-          "Ignoring incompatible target_voters advertisement"
-        );
-        continue;
-      }
-      if let Some(previous) = incarnations.get(&member.node_id) {
-        if previous.gossip_advertise_addr != id.gossip_advertise_addr {
-          anyhow::bail!("duplicate live Raft node ID in gossip: {}", id.node_id);
-        }
-        if previous.generation_id >= id.generation_id {
-          continue;
-        }
-      }
-      incarnations.insert(member.node_id, id);
-      members.insert(member.node_id, member);
     }
     let mut addresses = BTreeSet::new();
     for member in members.values() {
       if !addresses.insert(&member.raft_addr) {
         anyhow::bail!(
-          "duplicate live Raft address in gossip: {}",
+          "duplicate live Raft address in libp2p: {}",
           member.raft_addr
         );
       }
     }
     Ok(members)
+  }
+
+  pub fn peer_id(&self) -> PeerId {
+    self.peer_id
   }
 
   pub async fn status(&self, node: &RaftNode) -> anyhow::Result<ClusterStatus> {
@@ -117,6 +118,17 @@ impl Discovery {
       .raft_handle()
       .context("Raft is required for cluster status")?;
     let metrics = raft.metrics().borrow_watched().clone();
+    let peer_ids: BTreeMap<_, _> = self
+      .live
+      .read()
+      .await
+      .iter()
+      .map(|(peer, record)| (record.member.node_id, peer.to_string()))
+      .chain(std::iter::once((
+        self.local.node_id,
+        self.peer_id.to_string(),
+      )))
+      .collect();
     let membership = &metrics.membership_config;
     let voters: BTreeSet<_> = membership.voter_ids().collect();
     let mut members: BTreeMap<_, _> = membership
@@ -128,7 +140,8 @@ impl Discovery {
             node_id: *id,
             raft_addr: member.addr.clone(),
             http_addr: live.get(id).and_then(|member| member.http_addr.clone()),
-            gossip_live: live.contains_key(id),
+            peer_id: peer_ids.get(id).cloned(),
+            p2p_live: live.contains_key(id),
             joined: true,
             voter: voters.contains(id),
           },
@@ -140,7 +153,8 @@ impl Discovery {
         node_id: id,
         raft_addr: member.raft_addr,
         http_addr: member.http_addr,
-        gossip_live: true,
+        peer_id: peer_ids.get(&id).cloned(),
+        p2p_live: true,
         joined: false,
         voter: false,
       });
@@ -254,15 +268,14 @@ impl AddressResolver for Discovery {
 
 pub struct DiscoveryRuntime {
   pub discovery: Arc<Discovery>,
-  handle: Option<ChitchatHandle>,
+  transport: Option<transport::TransportRuntime>,
   reconciler: Option<JoinHandle<()>>,
 }
 
 impl DiscoveryRuntime {
   pub async fn start(config: &Config) -> anyhow::Result<Self> {
     config.validate()?;
-    anyhow::ensure!(config.gossip.enabled, "gossip is disabled");
-    let gossip = &config.gossip;
+    anyhow::ensure!(config.p2p.enabled, "libp2p is disabled");
     let raft_addr: SocketAddr = config.raft_advertise_addr().parse()?;
     let member = Member {
       node_id: config.node.node_id,
@@ -271,39 +284,23 @@ impl DiscoveryRuntime {
         .http
         .enabled
         .then(|| SocketAddr::new(raft_addr.ip(), config.http.port).to_string()),
-      target_voters: gossip.target_voters,
+      target_voters: config.p2p.target_voters,
     };
     let generation = next_generation(config)?;
-    let handle = spawn_chitchat(
-      ChitchatConfig {
-        chitchat_id: ChitchatId::new(
-          config.node.node_id.to_string(),
-          generation,
-          gossip.advertise_addr.unwrap_or(gossip.listen_addr),
-        ),
-        cluster_id: gossip.cluster_id.clone(),
-        extra_cluster_ids: Default::default(),
-        gossip_interval: Duration::from_millis(gossip.gossip_interval_ms),
-        listen_addr: gossip.listen_addr,
-        seed_nodes: gossip.seed_nodes.clone(),
-        failure_detector_config: Default::default(),
-        marked_for_deletion_grace_period: Duration::from_secs(60),
-        catchup_callback: None,
-        extra_liveness_predicate: None,
-        protocol_version: ProtocolVersion::V0,
-      },
-      vec![(MEMBER_KEY.to_string(), serde_json::to_string(&member)?)],
-      &UdpTransport,
-    )
-    .await?;
+    let live = Arc::new(RwLock::new(HashMap::new()));
+    let (peer_id, dht, transport) =
+      transport::start(config, member.clone(), generation, live.clone()).await?;
     let discovery = Arc::new(Discovery {
-      chitchat: handle.chitchat(),
-      config: gossip.clone(),
+      local: member,
+      live,
+      peer_id,
+      config: config.p2p.clone(),
       static_addresses: config.resolver_addresses(),
+      dht,
     });
     Ok(Self {
       discovery,
-      handle: Some(handle),
+      transport: Some(transport),
       reconciler: None,
     })
   }
@@ -332,10 +329,10 @@ impl DiscoveryRuntime {
 
   pub async fn terminated(&self) -> anyhow::Result<()> {
     self
-      .handle
+      .transport
       .as_ref()
-      .context("gossip is stopped")?
-      .termination_watcher()
+      .context("libp2p is stopped")?
+      .terminated()
       .await
   }
 
@@ -344,8 +341,8 @@ impl DiscoveryRuntime {
       reconciler.abort();
       let _ = reconciler.await;
     }
-    if let Some(handle) = self.handle.take() {
-      handle.shutdown().await?;
+    if let Some(transport) = self.transport.take() {
+      transport.shutdown().await?;
     }
     Ok(())
   }
@@ -356,26 +353,23 @@ impl Drop for DiscoveryRuntime {
     if let Some(reconciler) = &self.reconciler {
       reconciler.abort();
     }
-    if let Some(handle) = &self.handle {
-      let _ = handle.initiate_shutdown();
-    }
   }
 }
 
 fn next_generation(config: &Config) -> anyhow::Result<u64> {
   config.ensure_data_dir()?;
-  let path = config.node.data_dir.join("gossip-generation");
+  let path = config.node.data_dir.join("p2p-generation");
   let previous: u64 = match std::fs::read_to_string(&path) {
     Ok(value) => value
       .parse()
-      .context("invalid persisted gossip generation")?,
+      .context("invalid persisted libp2p generation")?,
     Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
     Err(error) => return Err(error.into()),
   };
   let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
   let generation = previous
     .checked_add(1)
-    .context("gossip generation overflow")?
+    .context("libp2p generation overflow")?
     .max(now);
   let temporary = path.with_extension("tmp");
   let mut file = std::fs::File::create(&temporary)?;
@@ -399,10 +393,7 @@ mod tests {
     let initial = next_generation(&config)?;
     assert!(next_generation(&config)? > initial);
     let future = initial + 1_000_000;
-    std::fs::write(
-      directory.path().join("gossip-generation"),
-      future.to_string(),
-    )?;
+    std::fs::write(directory.path().join("p2p-generation"), future.to_string())?;
     assert_eq!(next_generation(&config)?, future + 1);
     Ok(())
   }
@@ -412,7 +403,7 @@ mod tests {
     let directory = tempfile::tempdir()?;
     let mut config = Config::default();
     config.node.data_dir = directory.path().into();
-    std::fs::write(directory.path().join("gossip-generation"), "invalid")?;
+    std::fs::write(directory.path().join("p2p-generation"), "invalid")?;
     assert!(next_generation(&config).is_err());
     Ok(())
   }

@@ -71,11 +71,14 @@ async fn main() -> anyhow::Result<()> {
 
   // Startup phase: initialize Raft runtime and network wiring.
   info!("Creating Raft node (Phase 5.2)...");
-  let mut discovery_runtime = if config.gossip.enabled {
+  let mut discovery_runtime = if config.p2p.enabled {
     Some(DiscoveryRuntime::start(&config).await?)
   } else {
     None
   };
+  if let Some(runtime) = &discovery_runtime {
+    runtime.discovery.index_storage(storage.clone()).await?;
+  }
   let resolver: Arc<dyn AddressResolver + Send + Sync> = match &discovery_runtime {
     Some(runtime) => runtime.discovery.clone(),
     None => Arc::new(StaticAddressResolver::new(config.resolver_addresses())),
@@ -191,14 +194,14 @@ async fn main() -> anyhow::Result<()> {
               Some(runtime) => runtime.terminated().await,
               None => std::future::pending().await,
           }
-      } => Err(anyhow::anyhow!("gossip service stopped unexpectedly: {result:?}")),
+      } => Err(anyhow::anyhow!("libp2p service stopped unexpectedly: {result:?}")),
   };
   shutdown_signal.shutdown();
   info!("Shutdown signal received, stopping services");
   if let Some(runtime) = discovery_runtime.take()
     && let Err(error) = runtime.shutdown().await
   {
-    error!(%error, "Gossip shutdown failed");
+    error!(%error, "libp2p shutdown failed");
   }
 
   // Shutdown phase: stop external services and local runtime.

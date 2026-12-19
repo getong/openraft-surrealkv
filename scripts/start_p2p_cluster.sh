@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 node_count=${1:-3}
 if [[ ! "$node_count" =~ ^[1-9][0-9]*$ ]] || (( node_count > 100 )); then
-    echo "Usage: bash scripts/start_gossip_cluster.sh [node-count: 1..100]" >&2
+    echo "Usage: bash scripts/start_p2p_cluster.sh [node-count: 1..100]" >&2
     exit 1
 fi
 
@@ -27,16 +27,16 @@ for (( node_id=1; node_id<=node_count; node_id++ )); do
         --node-id "$node_id" \
         --listen-addr "127.0.0.1:$((50050 + node_id))" \
         --http-port "$((8079 + node_id))" \
-        --data-dir "data/gossip/node_${node_id}" \
-        --gossip --cluster-id local-gossip \
-        --gossip-listen-addr "127.0.0.1:$((60000 + node_id))" \
-        --gossip-seeds 127.0.0.1:60001 \
+        --data-dir "data/p2p/node_${node_id}" \
+        --p2p --cluster-id local-p2p \
+        --p2p-listen-addr "127.0.0.1:$((60000 + node_id))" \
+        --p2p-seeds 127.0.0.1:60001 \
         --target-voters 3 --bootstrap="$bootstrap" \
-        > "${TMPDIR:-/tmp}/openraft-gossip-${node_id}.log" 2>&1 &
+        > "${TMPDIR:-/tmp}/openraft-p2p-${node_id}.log" 2>&1 &
     processes+=("$!")
 done
 
-echo "Started ${node_count} nodes; data: data/gossip; logs: ${TMPDIR:-/tmp}/openraft-gossip-*.log"
+echo "Started ${node_count} nodes; data: data/p2p; logs: ${TMPDIR:-/tmp}/openraft-p2p-*.log"
 echo "Inspect membership: curl http://127.0.0.1:8080/cluster"
 echo "Ctrl+C stops this cluster and retains its data."
 wait

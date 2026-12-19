@@ -15,8 +15,8 @@ pub struct Config {
   pub raft: RaftConfig,
   #[serde(default)]
   pub cluster: ClusterConfig,
-  #[serde(default)]
-  pub gossip: GossipConfig,
+  #[serde(default, alias = "gossip")]
+  pub p2p: P2pConfig,
   pub snapshot: SnapshotConfig,
   pub storage: StorageConfig,
   pub logging: LoggingConfig,
@@ -113,31 +113,48 @@ pub struct PeerConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct GossipConfig {
+pub struct P2pConfig {
   pub enabled: bool,
   pub cluster_id: String,
   pub listen_addr: SocketAddr,
   pub advertise_addr: Option<SocketAddr>,
   pub raft_advertise_addr: Option<String>,
   pub seed_nodes: Vec<String>,
-  pub gossip_interval_ms: u64,
+  #[serde(alias = "gossip_interval_ms")]
+  pub announce_interval_ms: u64,
+  pub peer_timeout_ms: u64,
+  pub mdns_enabled: bool,
+  pub kad_query_timeout_ms: u64,
+  pub kad_discovery_interval_ms: u64,
+  pub kad_provider_ttl_secs: u64,
+  pub kad_provider_refresh_secs: u64,
+  pub key_index_batch_size: usize,
+  pub key_index_max_keys: usize,
   pub reconcile_interval_ms: u64,
   pub membership_timeout_ms: u64,
   pub target_voters: usize,
 }
 
-impl Default for GossipConfig {
+impl Default for P2pConfig {
   fn default() -> Self {
     Self {
       enabled: false,
       cluster_id: "openraft-surrealkv".to_string(),
       listen_addr: "127.0.0.1:60001"
         .parse()
-        .expect("valid default gossip address"),
+        .expect("valid default libp2p address"),
       advertise_addr: None,
       raft_advertise_addr: None,
       seed_nodes: Vec::new(),
-      gossip_interval_ms: 500,
+      announce_interval_ms: 500,
+      peer_timeout_ms: 10_000,
+      mdns_enabled: false,
+      kad_query_timeout_ms: 3000,
+      kad_discovery_interval_ms: 1000,
+      kad_provider_ttl_secs: 600,
+      kad_provider_refresh_secs: 60,
+      key_index_batch_size: 32,
+      key_index_max_keys: 100_000,
       reconcile_interval_ms: 1000,
       membership_timeout_ms: 10_000,
       target_voters: 3,
@@ -163,7 +180,7 @@ impl Default for Config {
         max_payload_entries: 300,
       },
       cluster: ClusterConfig::default(),
-      gossip: GossipConfig::default(),
+      p2p: P2pConfig::default(),
       snapshot: SnapshotConfig {
         checkpoint_interval_secs: 3600,
         max_delta_chain: 5,
@@ -217,23 +234,26 @@ pub struct CliArgs {
   #[arg(long, env = "CLUSTER_BOOTSTRAP", num_args = 0..=1, default_missing_value = "true")]
   pub bootstrap: Option<bool>,
 
-  #[arg(long, env = "GOSSIP_ENABLED", num_args = 0..=1, default_missing_value = "true")]
-  pub gossip: Option<bool>,
+  #[arg(long, alias = "gossip", env = "P2P_ENABLED", num_args = 0..=1, default_missing_value = "true")]
+  pub p2p: Option<bool>,
 
   #[arg(long, env = "CLUSTER_ID")]
   pub cluster_id: Option<String>,
 
-  #[arg(long, env = "GOSSIP_LISTEN_ADDR")]
-  pub gossip_listen_addr: Option<SocketAddr>,
+  #[arg(long, alias = "gossip-listen-addr", env = "P2P_LISTEN_ADDR")]
+  pub p2p_listen_addr: Option<SocketAddr>,
 
-  #[arg(long, env = "GOSSIP_ADVERTISE_ADDR")]
-  pub gossip_advertise_addr: Option<SocketAddr>,
+  #[arg(long, alias = "gossip-advertise-addr", env = "P2P_ADVERTISE_ADDR")]
+  pub p2p_advertise_addr: Option<SocketAddr>,
 
   #[arg(long, env = "RAFT_ADVERTISE_ADDR")]
   pub raft_advertise_addr: Option<String>,
 
-  #[arg(long, env = "GOSSIP_SEEDS", value_delimiter = ',')]
-  pub gossip_seeds: Option<Vec<String>>,
+  #[arg(long, alias = "gossip-seeds", env = "P2P_SEEDS", value_delimiter = ',')]
+  pub p2p_seeds: Option<Vec<String>>,
+
+  #[arg(long, env = "P2P_MDNS", num_args = 0..=1, default_missing_value = "true")]
+  pub p2p_mdns: Option<bool>,
 
   #[arg(long, env = "TARGET_VOTERS")]
   pub target_voters: Option<usize>,
@@ -282,26 +302,29 @@ impl Config {
     if let Some(bootstrap) = args.bootstrap {
       config.cluster.bootstrap = bootstrap;
     }
-    if let Some(enabled) = args.gossip {
-      config.gossip.enabled = enabled;
+    if let Some(enabled) = args.p2p {
+      config.p2p.enabled = enabled;
     }
     if let Some(cluster_id) = args.cluster_id {
-      config.gossip.cluster_id = cluster_id;
+      config.p2p.cluster_id = cluster_id;
     }
-    if let Some(addr) = args.gossip_listen_addr {
-      config.gossip.listen_addr = addr;
+    if let Some(addr) = args.p2p_listen_addr {
+      config.p2p.listen_addr = addr;
     }
-    if let Some(addr) = args.gossip_advertise_addr {
-      config.gossip.advertise_addr = Some(addr);
+    if let Some(addr) = args.p2p_advertise_addr {
+      config.p2p.advertise_addr = Some(addr);
     }
     if let Some(addr) = args.raft_advertise_addr {
-      config.gossip.raft_advertise_addr = Some(addr);
+      config.p2p.raft_advertise_addr = Some(addr);
     }
-    if let Some(seeds) = args.gossip_seeds {
-      config.gossip.seed_nodes = seeds;
+    if let Some(seeds) = args.p2p_seeds {
+      config.p2p.seed_nodes = seeds;
+    }
+    if let Some(enabled) = args.p2p_mdns {
+      config.p2p.mdns_enabled = enabled;
     }
     if let Some(target) = args.target_voters {
-      config.gossip.target_voters = target;
+      config.p2p.target_voters = target;
     }
 
     // 3. Validate final config.
@@ -328,39 +351,44 @@ impl Config {
       anyhow::bail!("HTTP port cannot be 0 when HTTP is enabled");
     }
 
-    if self.gossip.enabled {
-      if self.gossip.cluster_id.trim().is_empty() {
-        anyhow::bail!("gossip.cluster_id cannot be empty");
+    if self.p2p.enabled {
+      if self.p2p.cluster_id.trim().is_empty() {
+        anyhow::bail!("p2p.cluster_id cannot be empty");
       }
-      if self.gossip.target_voters == 0
-        || self.gossip.gossip_interval_ms == 0
-        || self.gossip.reconcile_interval_ms == 0
-        || self.gossip.membership_timeout_ms == 0
+      if self.p2p.target_voters == 0
+        || self.p2p.announce_interval_ms == 0
+        || self.p2p.reconcile_interval_ms == 0
+        || self.p2p.membership_timeout_ms == 0
       {
-        anyhow::bail!("gossip voter count and intervals must be greater than zero");
+        anyhow::bail!("libp2p voter count and intervals must be greater than zero");
       }
-      let advertise = self
-        .gossip
-        .advertise_addr
-        .unwrap_or(self.gossip.listen_addr);
-      if self.gossip.listen_addr.port() == 0
+      if self.p2p.peer_timeout_ms <= self.p2p.announce_interval_ms {
+        anyhow::bail!("p2p.peer_timeout_ms must exceed announce_interval_ms");
+      }
+      if self.p2p.kad_query_timeout_ms == 0
+        || self.p2p.kad_discovery_interval_ms == 0
+        || self.p2p.kad_provider_refresh_secs == 0
+        || self.p2p.kad_provider_ttl_secs <= self.p2p.kad_provider_refresh_secs
+        || self.p2p.key_index_batch_size == 0
+        || self.p2p.key_index_max_keys == 0
+        || self.p2p.key_index_max_keys.checked_add(1).is_none()
+      {
+        anyhow::bail!("invalid Kademlia timeout, provider TTL/refresh or key index capacity");
+      }
+      let advertise = self.p2p.advertise_addr.unwrap_or(self.p2p.listen_addr);
+      if self.p2p.listen_addr.port() == 0
         || advertise.port() == 0
         || advertise.ip().is_unspecified()
         || advertise.ip().is_multicast()
       {
-        anyhow::bail!("gossip requires a nonzero port and a concrete advertise IP");
+        anyhow::bail!("libp2p requires a nonzero port and a concrete advertise IP");
       }
       let raft_addr: SocketAddr = self.raft_advertise_addr().parse()?;
       if raft_addr.port() == 0 || raft_addr.ip().is_unspecified() || raft_addr.ip().is_multicast() {
-        anyhow::bail!("gossip requires a concrete raft_advertise_addr with a nonzero port");
+        anyhow::bail!("libp2p requires a concrete raft_advertise_addr with a nonzero port");
       }
-      for seed in &self.gossip.seed_nodes {
-        let valid = seed.rsplit_once(':').is_some_and(|(host, port)| {
-          !host.trim().is_empty() && port.parse::<u16>().is_ok_and(|port| port > 0)
-        });
-        if !valid {
-          anyhow::bail!("invalid gossip seed address: {seed}");
-        }
+      for seed in &self.p2p.seed_nodes {
+        crate::discovery::parse_seed(seed)?;
       }
     }
 
@@ -430,7 +458,7 @@ impl Config {
 
   pub fn raft_advertise_addr(&self) -> &str {
     self
-      .gossip
+      .p2p
       .raft_advertise_addr
       .as_deref()
       .unwrap_or(&self.node.listen_addr)
@@ -455,6 +483,10 @@ impl Config {
     // Check gRPC listen address availability.
     Self::check_bindable(&self.node.listen_addr)?;
 
+    if self.p2p.enabled {
+      Self::check_bindable(&self.p2p.listen_addr.to_string())?;
+    }
+
     // Check HTTP port availability.
     if self.http.enabled {
       let http_addr = format!("0.0.0.0:{}", self.http.port);
@@ -477,49 +509,103 @@ mod tests {
   use super::*;
 
   #[test]
-  fn test_gossip_defaults_preserve_static_configs() -> anyhow::Result<()> {
+  fn test_p2p_defaults_preserve_static_configs() -> anyhow::Result<()> {
     let mut encoded = toml::Value::try_from(Config::default())?;
-    encoded.as_table_mut().unwrap().remove("gossip");
+    encoded.as_table_mut().unwrap().remove("p2p");
     let decoded: Config = encoded.try_into()?;
-    assert!(!decoded.gossip.enabled);
+    assert!(!decoded.p2p.enabled);
     decoded.validate()?;
     Ok(())
   }
 
   #[test]
-  fn test_gossip_requires_concrete_advertised_addresses() {
+  fn test_p2p_requires_concrete_advertised_addresses() {
     let mut config = Config::default();
-    config.gossip.enabled = true;
-    config.gossip.listen_addr = "0.0.0.0:60001".parse().unwrap();
+    config.p2p.enabled = true;
+    config.p2p.listen_addr = "0.0.0.0:60001".parse().unwrap();
     assert!(config.validate().is_err());
-    config.gossip.advertise_addr = Some("192.0.2.1:60001".parse().unwrap());
+    config.p2p.advertise_addr = Some("192.0.2.1:60001".parse().unwrap());
     config.node.listen_addr = "0.0.0.0:50051".into();
     assert!(config.validate().is_err());
-    config.gossip.raft_advertise_addr = Some("192.0.2.1:50051".into());
+    config.p2p.raft_advertise_addr = Some("192.0.2.1:50051".into());
     assert!(config.validate().is_ok());
     assert_eq!(config.cluster_members()[&1].addr, "192.0.2.1:50051");
   }
 
   #[test]
-  fn test_gossip_rejects_zero_settings_and_bad_seeds() {
+  fn test_p2p_rejects_zero_settings_and_bad_seeds() {
     let mut config = Config::default();
-    config.gossip.enabled = true;
-    for setting in ["voters", "gossip", "reconcile", "timeout"] {
+    config.p2p.enabled = true;
+    for setting in ["voters", "announce", "reconcile", "timeout", "expiry"] {
       let mut invalid = config.clone();
       match setting {
-        "voters" => invalid.gossip.target_voters = 0,
-        "gossip" => invalid.gossip.gossip_interval_ms = 0,
-        "reconcile" => invalid.gossip.reconcile_interval_ms = 0,
-        _ => invalid.gossip.membership_timeout_ms = 0,
+        "voters" => invalid.p2p.target_voters = 0,
+        "announce" => invalid.p2p.announce_interval_ms = 0,
+        "reconcile" => invalid.p2p.reconcile_interval_ms = 0,
+        "timeout" => invalid.p2p.membership_timeout_ms = 0,
+        _ => invalid.p2p.peer_timeout_ms = invalid.p2p.announce_interval_ms,
       }
       assert!(invalid.validate().is_err(), "{setting}");
     }
     for seed in ["", "localhost", "localhost:0", "localhost:65536"] {
-      config.gossip.seed_nodes = vec![seed.into()];
+      config.p2p.seed_nodes = vec![seed.into()];
       assert!(config.validate().is_err(), "{seed}");
     }
-    config.gossip.seed_nodes = vec!["seed.example:60001".into(), "[::1]:60001".into()];
+    config.p2p.seed_nodes = vec!["seed.example:60001".into(), "[::1]:60001".into()];
     assert!(config.validate().is_ok());
+  }
+
+  #[test]
+  fn test_legacy_gossip_table_and_flags_map_to_p2p() -> anyhow::Result<()> {
+    let mut encoded = toml::Value::try_from(Config::default())?;
+    let table = encoded.as_table_mut().unwrap();
+    let mut legacy = table.remove("p2p").unwrap();
+    let settings = legacy.as_table_mut().unwrap();
+    let interval = settings.remove("announce_interval_ms").unwrap();
+    settings.insert("gossip_interval_ms".into(), interval);
+    table.insert("gossip".into(), legacy);
+    let decoded: Config = encoded.try_into()?;
+    assert_eq!(decoded.p2p.announce_interval_ms, 500);
+    assert_eq!(decoded.p2p.peer_timeout_ms, 10_000);
+    for prefix in ["p2p", "gossip"] {
+      let arguments = CliArgs::try_parse_from([
+        "openraft-surrealkv".to_string(),
+        format!("--{prefix}"),
+        format!("--{prefix}-listen-addr=127.0.0.1:60002"),
+        format!("--{prefix}-seeds=/dns/seed.example/tcp/60001,127.0.0.1:60003"),
+      ])?;
+      assert_eq!(arguments.p2p, Some(true));
+      assert_eq!(arguments.p2p_listen_addr, Some("127.0.0.1:60002".parse()?));
+      assert_eq!(arguments.p2p_seeds.unwrap().len(), 2);
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn test_kad_rejects_invalid_timeouts_ttl_and_capacity() {
+    let mut config = Config::default();
+    config.p2p.enabled = true;
+    for setting in [
+      "query",
+      "discovery",
+      "refresh",
+      "ttl",
+      "batch",
+      "capacity",
+      "overflow",
+    ] {
+      let mut invalid = config.clone();
+      match setting {
+        "query" => invalid.p2p.kad_query_timeout_ms = 0,
+        "discovery" => invalid.p2p.kad_discovery_interval_ms = 0,
+        "refresh" => invalid.p2p.kad_provider_refresh_secs = 0,
+        "ttl" => invalid.p2p.kad_provider_ttl_secs = invalid.p2p.kad_provider_refresh_secs,
+        "batch" => invalid.p2p.key_index_batch_size = 0,
+        "capacity" => invalid.p2p.key_index_max_keys = 0,
+        _ => invalid.p2p.key_index_max_keys = usize::MAX,
+      }
+      assert!(invalid.validate().is_err(), "{setting}");
+    }
   }
 
   #[test]

@@ -1,11 +1,6 @@
 #![cfg(feature = "integration-cluster")]
 
-use std::{
-  future::Future,
-  net::{TcpListener, UdpSocket},
-  sync::Arc,
-  time::Duration,
-};
+use std::{future::Future, net::TcpListener, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use openraft::rt::WatchReceiver;
@@ -26,21 +21,22 @@ use tokio::{sync::oneshot, task::JoinHandle};
 struct Node {
   tree: Arc<surrealkv::Tree>,
   raft: Arc<RaftNode>,
-  gossip: DiscoveryRuntime,
+  p2p: DiscoveryRuntime,
   stop: oneshot::Sender<()>,
   server: JoinHandle<openraft_surrealkv::error::Result<()>>,
 }
 
 impl Node {
   async fn start(config: &Config) -> anyhow::Result<Self> {
-    let mut gossip = DiscoveryRuntime::start(config).await?;
+    let mut p2p = DiscoveryRuntime::start(config).await?;
     let tree = Arc::new(
       TreeBuilder::new()
         .with_path(config.node.data_dir.join("kv"))
         .build()?,
     );
     let storage = Arc::new(SurrealStorage::new(tree.clone()).await?);
-    let network = Arc::new(GrpcRaftNetworkFactory::new(gossip.discovery.clone()));
+    p2p.discovery.index_storage(storage.clone()).await?;
+    let network = Arc::new(GrpcRaftNetworkFactory::new(p2p.discovery.clone()));
     let raft = Arc::new(RaftNode::new(config, storage, network).await?);
     let (stop, receiver) = oneshot::channel();
     let handle = Arc::new(raft.raft_handle().context("missing Raft handle")?);
@@ -66,18 +62,18 @@ impl Node {
     if config.cluster.bootstrap {
       raft.initialize_cluster(config.cluster_members()).await?;
     }
-    gossip.start_reconciler(raft.clone())?;
+    p2p.start_reconciler(raft.clone())?;
     Ok(Self {
       tree,
       raft,
-      gossip,
+      p2p,
       stop,
       server,
     })
   }
 
   async fn shutdown(self) -> anyhow::Result<()> {
-    self.gossip.shutdown().await?;
+    self.p2p.shutdown().await?;
     self.raft.shutdown().await?;
     let _ = self.stop.send(());
     self.server.await??;
@@ -116,13 +112,18 @@ fn config(
   config.http.enabled = false;
   config.raft.heartbeat_interval_ms = 50;
   config.raft.election_timeout_ms = 300;
-  config.gossip.enabled = true;
-  config.gossip.cluster_id = cluster_id.into();
-  config.gossip.listen_addr = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
-  config.gossip.seed_nodes = seed.into_iter().collect();
-  config.gossip.gossip_interval_ms = 50;
-  config.gossip.reconcile_interval_ms = 50;
-  config.gossip.membership_timeout_ms = 2000;
+  config.p2p.enabled = true;
+  config.p2p.cluster_id = cluster_id.into();
+  config.p2p.listen_addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+  config.p2p.seed_nodes = seed.into_iter().collect();
+  config.p2p.announce_interval_ms = 50;
+  config.p2p.peer_timeout_ms = 1000;
+  config.p2p.reconcile_interval_ms = 50;
+  config.p2p.membership_timeout_ms = 2000;
+  config.p2p.kad_discovery_interval_ms = 100;
+  config.p2p.kad_query_timeout_ms = 1000;
+  config.p2p.kad_provider_refresh_secs = 1;
+  config.p2p.kad_provider_ttl_secs = 5;
   Ok(config)
 }
 
@@ -150,14 +151,27 @@ async fn discover_expand_replicate_restart_and_failover() -> anyhow::Result<()> 
   })
   .await?;
 
-  let seed = first_config.gossip.listen_addr.to_string();
+  let seed = first_config.p2p.listen_addr.to_string();
   let second_config = config(base.path(), 2, "expansion", Some(seed.clone()))?;
   let third_config = config(base.path(), 3, "expansion", Some(seed.clone()))?;
   let second = Node::start(&second_config).await?;
   let third = Node::start(&third_config).await?;
   eventually("three voters", || async {
-    let status = first.gossip.discovery.status(&first.raft).await?;
+    let status = first.p2p.discovery.status(&first.raft).await?;
     Ok(status.members.iter().filter(|member| member.voter).count() == 3)
+  })
+  .await?;
+  eventually("Kademlia providers on all committed replicas", || async {
+    let lookup = first.p2p.discovery.find_key("before-join").await?;
+    Ok(
+      lookup.complete
+        && lookup
+          .providers
+          .iter()
+          .map(|provider| provider.node_id)
+          .collect::<std::collections::BTreeSet<_>>()
+          == std::collections::BTreeSet::from([1, 2, 3]),
+    )
   })
   .await?;
 
@@ -197,7 +211,7 @@ async fn discover_expand_replicate_restart_and_failover() -> anyhow::Result<()> 
   let fourth_config = config(base.path(), 4, "expansion", Some(seed))?;
   let fourth = Node::start(&fourth_config).await?;
   eventually("fourth replica catchup", || async {
-    let status = first.gossip.discovery.status(&first.raft).await?;
+    let status = first.p2p.discovery.status(&first.raft).await?;
     Ok(
       status.members.len() == 4
         && status.members.iter().filter(|member| member.voter).count() == 3
@@ -219,11 +233,38 @@ async fn discover_expand_replicate_restart_and_failover() -> anyhow::Result<()> 
     .await;
   assert!(rejected.is_err());
   assert_eq!(fourth.raft.read_key("uncommitted").await?, None);
+  assert!(
+    first
+      .p2p
+      .discovery
+      .find_key("uncommitted")
+      .await?
+      .providers
+      .is_empty()
+  );
+  eventually(
+    "snapshot installation rebuilds the Kademlia key index",
+    || async {
+      Ok(
+        first
+          .p2p
+          .discovery
+          .find_key("before-join")
+          .await?
+          .providers
+          .iter()
+          .any(|provider| provider.node_id == 4),
+      )
+    },
+  )
+  .await?;
 
+  let fourth_peer_id = fourth.p2p.discovery.peer_id();
   fourth.shutdown().await?;
   let fourth = Node::start(&fourth_config).await?;
-  eventually("restarted gossip incarnation", || async {
-    Ok(first.gossip.discovery.members().await?.contains_key(&4))
+  assert_eq!(fourth.p2p.discovery.peer_id(), fourth_peer_id);
+  eventually("restarted libp2p identity", || async {
+    Ok(first.p2p.discovery.members().await?.contains_key(&4))
   })
   .await?;
   first.shutdown().await?;
@@ -253,7 +294,40 @@ async fn discover_expand_replicate_restart_and_failover() -> anyhow::Result<()> 
     Ok(fourth.raft.read_key("after-failover").await?.as_deref() == Some(b"replicated"))
   })
   .await?;
-  let status = second.gossip.discovery.status(&second.raft).await?;
+  eventually("failed seed expires without removing its vote", || async {
+    let status = second.p2p.discovery.status(&second.raft).await?;
+    Ok(
+      status
+        .members
+        .iter()
+        .any(|member| member.node_id == 1 && member.voter && member.joined && !member.p2p_live),
+    )
+  })
+  .await?;
+  let fifth_seed = format!(
+    "/ip4/127.0.0.1/tcp/{}/p2p/{}",
+    second_config.p2p.listen_addr.port(),
+    second.p2p.discovery.peer_id(),
+  );
+  let fifth_config = config(base.path(), 5, "expansion", Some(fifth_seed))?;
+  let fifth = Node::start(&fifth_config).await?;
+  eventually(
+    "discover and replicate after the original seed stops",
+    || async {
+      let status = second.p2p.discovery.status(&second.raft).await?;
+      Ok(
+        status.members.iter().any(|member| {
+          member.node_id == 5
+            && member.joined
+            && member.p2p_live
+            && !member.voter
+            && member.peer_id.as_deref() == Some(fifth.p2p.discovery.peer_id().to_string().as_str())
+        }) && fifth.raft.read_key("after-failover").await?.as_deref() == Some(b"replicated"),
+      )
+    },
+  )
+  .await?;
+  let status = second.p2p.discovery.status(&second.raft).await?;
   assert_eq!(
     status.members.iter().filter(|member| member.voter).count(),
     3
@@ -264,6 +338,7 @@ async fn discover_expand_replicate_restart_and_failover() -> anyhow::Result<()> 
       .iter()
       .any(|member| member.node_id == 1 && member.voter)
   );
+  fifth.shutdown().await?;
   fourth.shutdown().await?;
   second.shutdown().await?;
   third.shutdown().await?;
@@ -273,7 +348,7 @@ async fn discover_expand_replicate_restart_and_failover() -> anyhow::Result<()> 
   let third = Node::start(&third_config).await?;
   let fourth = Node::start(&fourth_config).await?;
   eventually("full cluster restart and catchup", || async {
-    let status = first.gossip.discovery.status(&first.raft).await?;
+    let status = first.p2p.discovery.status(&first.raft).await?;
     Ok(
       status.leader_id.is_some()
         && status.members.iter().filter(|member| member.voter).count() == 3
@@ -281,6 +356,19 @@ async fn discover_expand_replicate_restart_and_failover() -> anyhow::Result<()> 
         && fourth.raft.read_key("before-join").await?.as_deref() == Some(b"committed"),
     )
   })
+  .await?;
+  eventually(
+    "restarted replicas rebuild provider records from durable keys",
+    || async {
+      let lookup = first.p2p.discovery.find_key("before-join").await?;
+      Ok([1, 2, 3, 4].iter().all(|node_id| {
+        lookup
+          .providers
+          .iter()
+          .any(|provider| provider.node_id == *node_id)
+      }))
+    },
+  )
   .await?;
   fourth.shutdown().await?;
   third.shutdown().await?;
@@ -297,15 +385,77 @@ async fn seeds_do_not_bootstrap_or_cross_cluster_ids() -> anyhow::Result<()> {
     base.path(),
     2,
     "cluster-b",
-    Some(first_config.gossip.listen_addr.to_string()),
+    Some(first_config.p2p.listen_addr.to_string()),
   )?;
   let first = Node::start(&first_config).await?;
   let second = Node::start(&second_config).await?;
   tokio::time::sleep(Duration::from_secs(2)).await;
-  assert_eq!(first.gossip.discovery.members().await?.len(), 1);
-  assert_eq!(second.gossip.discovery.members().await?.len(), 1);
+  assert_eq!(first.p2p.discovery.members().await?.len(), 1);
+  assert_eq!(second.p2p.discovery.members().await?.len(), 1);
   assert!(!first.raft.raft_handle().unwrap().is_initialized().await?);
   assert!(!second.raft.raft_handle().unwrap().is_initialized().await?);
+  second.shutdown().await?;
+  first.shutdown().await?;
+  Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_provider_index_tracks_raft_deletes_on_learners() -> anyhow::Result<()> {
+  let base = tempfile::tempdir()?;
+  let mut first_config = config(base.path(), 1, "key-deletes", None)?;
+  first_config.cluster.bootstrap = true;
+  first_config.p2p.target_voters = 1;
+  let mut second_config = config(
+    base.path(),
+    2,
+    "key-deletes",
+    Some(first_config.p2p.listen_addr.to_string()),
+  )?;
+  second_config.p2p.target_voters = 1;
+  let first = Node::start(&first_config).await?;
+  let second = Node::start(&second_config).await?;
+  eventually("leader write", || async {
+    Ok(
+      first
+        .raft
+        .client_write(KVRequest::Set {
+          key: "indexed".into(),
+          value: Vec::new(),
+        })
+        .await
+        .is_ok(),
+    )
+  })
+  .await?;
+  eventually("learner advertises committed empty value", || async {
+    let lookup = first.p2p.discovery.find_key("indexed").await?;
+    Ok(
+      lookup
+        .providers
+        .iter()
+        .any(|provider| provider.node_id == 2 && provider.applied_index > 0),
+    )
+  })
+  .await?;
+  first
+    .raft
+    .client_write(KVRequest::Delete {
+      key: "indexed".into(),
+    })
+    .await?;
+  eventually("Raft delete removes providers on every replica", || async {
+    Ok(
+      second.raft.read_key("indexed").await?.is_none()
+        && first
+          .p2p
+          .discovery
+          .find_key("indexed")
+          .await?
+          .providers
+          .is_empty(),
+    )
+  })
+  .await?;
   second.shutdown().await?;
   first.shutdown().await?;
   Ok(())

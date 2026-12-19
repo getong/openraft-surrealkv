@@ -72,7 +72,7 @@ enabled = true
 # 指标监听地址（格式：host:port）
 listen_addr = "0.0.0.0:9090"
 
-[gossip]
+[p2p]
 # 启用后由 Leader 自动发现节点并通过 Raft 添加 learner / voter。
 # 动态集群可清空 cluster.peers，并省略 cluster.expected_voters。
 enabled = false
@@ -82,7 +82,20 @@ listen_addr = "127.0.0.1:60001"
 # advertise_addr = "192.168.1.10:60001"
 # raft_advertise_addr = "192.168.1.10:50051"
 seed_nodes = ["127.0.0.1:60001"]
-gossip_interval_ms = 500
+# 也支持 /ip4/127.0.0.1/tcp/60001/p2p/<PeerId> 和 DNS TCP multiaddr。
+announce_interval_ms = 500
+peer_timeout_ms = 10000
+# 可选的局域网自动发现；跨主机部署仍应配置 seed_nodes。
+mdns_enabled = false
+# Kademlia 使用 cluster_id 隔离协议和 provider key，并定期查找 OpenRaft 服务 provider。
+kad_query_timeout_ms = 3000
+kad_discovery_interval_ms = 1000
+# provider 自动续期；删除后的远端记录等 TTL 过期，查询会验证实际 key 是否仍存在。
+kad_provider_ttl_secs = 600
+kad_provider_refresh_secs = 60
+# 每 100ms 有界批量发布，最多同时发布这些 key；索引容量不包含 OpenRaft 服务记录。
+key_index_batch_size = 32
+key_index_max_keys = 100000
 reconcile_interval_ms = 1000
 membership_timeout_ms = 10000
 # 只补足 voter，不自动减少已有 voter；额外节点保持 learner。
