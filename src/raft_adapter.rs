@@ -1,8 +1,6 @@
 //! OpenRaft version abstraction layer
 //!
-//! This module provides trait-based abstractions to handle differences between
-//! OpenRaft 0.9.21 and 0.10.0-alpha.15, enabling seamless version switching
-//! via feature flags.
+//! This module provides trait-based abstractions around the OpenRaft storage API.
 //!
 //! # Design Principles
 //! 1. Version-agnostic interface for Phase 0-5 modules
@@ -22,11 +20,7 @@ pub struct SnapshotMetadata {
   pub members: Vec<(u64, openraft::BasicNode)>,
 }
 
-/// Adapter for RaftLogStorage trait across OpenRaft versions
-///
-/// This trait abstracts the storage layer to work with both:
-/// - openraft 0.10.0-alpha.15 (default)
-/// - openraft-legacy 0.10.0-alpha.15 (with feature flag)
+/// Adapter for the RaftLogStorage trait.
 #[async_trait::async_trait]
 pub trait RaftLogStorageAdapter: Send + Sync {
   /// Append a list of entries to the log
@@ -39,7 +33,7 @@ pub trait RaftLogStorageAdapter: Send + Sync {
   async fn purge(&self, upto: u64) -> Result<()>;
 }
 
-/// Adapter for RaftStateMachine trait across OpenRaft versions
+/// Adapter for the RaftStateMachine trait.
 #[async_trait::async_trait]
 pub trait RaftStateMachineAdapter: Send + Sync {
   /// Apply an entry to the state machine
@@ -52,7 +46,7 @@ pub trait RaftStateMachineAdapter: Send + Sync {
   async fn install_snapshot(&self, meta: SnapshotMetadata, snapshot: SnapshotData) -> Result<()>;
 }
 
-/// Configuration common to both OpenRaft versions
+/// Common Raft configuration.
 #[derive(Debug, Clone)]
 pub struct RaftConfig {
   /// Election timeout in milliseconds

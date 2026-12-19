@@ -1,13 +1,10 @@
 use std::{collections::HashMap, io::Cursor, sync::Arc, time::Duration};
 
 use openraft::{
-  errors::RaftError,
+  errors::{Fatal, RaftError},
   network::{RPCOption, RaftNetworkFactory, RaftNetworkV2},
-  raft::{AppendEntriesRequest, VoteRequest, VoteResponse},
+  raft::{AppendEntriesRequest, SnapshotResponse, StreamAppendResult, VoteRequest, VoteResponse},
   type_config::alias::{SnapshotMetaOf as SnapshotMeta, VoteOf as Vote},
-};
-use openraft_legacy::network_v1::{
-  AppendEntriesResponse, InstallSnapshotError, InstallSnapshotRequest, InstallSnapshotResponse,
 };
 use openraft_surrealkv::{
   network::{
@@ -41,9 +38,9 @@ impl RaftServiceHandler for MockHandler {
   async fn append_entries(
     &self,
     req: AppendEntriesRequest<RaftTypeConfig>,
-  ) -> Result<AppendEntriesResponse<RaftTypeConfig>, RaftError<RaftTypeConfig>> {
+  ) -> Result<StreamAppendResult<RaftTypeConfig>, RaftError<RaftTypeConfig>> {
     let _ = req;
-    Ok(AppendEntriesResponse::Success)
+    Ok(Ok(None))
   }
 
   async fn vote(
@@ -59,12 +56,10 @@ impl RaftServiceHandler for MockHandler {
 
   async fn install_snapshot(
     &self,
-    req: InstallSnapshotRequest<RaftTypeConfig>,
-  ) -> Result<
-    InstallSnapshotResponse<RaftTypeConfig>,
-    RaftError<RaftTypeConfig, InstallSnapshotError>,
-  > {
-    Ok(InstallSnapshotResponse { vote: req.vote })
+    vote: Vote<RaftTypeConfig>,
+    _snapshot: Snapshot<RaftTypeConfig>,
+  ) -> Result<SnapshotResponse<RaftTypeConfig>, Fatal<RaftTypeConfig>> {
+    Ok(SnapshotResponse::new(vote))
   }
 }
 

@@ -279,14 +279,6 @@ impl RaftLogStorage<RaftTypeConfig> for SurrealStorage {
   }
 }
 
-impl openraft_legacy::network_v1::SnapshotReceiverFactory<RaftTypeConfig> for SurrealStorage {
-  type SnapshotReceiver = SnapshotData;
-
-  async fn begin_receiving_snapshot(&mut self) -> Result<Self::SnapshotReceiver, io::Error> {
-    Ok(std::io::Cursor::new(Vec::new()))
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use std::sync::Arc;

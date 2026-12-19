@@ -6,28 +6,29 @@
 //! - Integration with OpenRaft RaftNetwork
 
 use std::{
+  collections::HashMap,
   future::{Future, pending},
+  io::Cursor,
   sync::Arc,
 };
 
 use openraft::{
-  errors::RaftError,
-  raft::{AppendEntriesRequest, VoteRequest, VoteResponse},
+  errors::{Fatal, RaftError},
+  raft::{AppendEntriesRequest, SnapshotResponse, StreamAppendResult, VoteRequest, VoteResponse},
+  type_config::alias::{SnapshotMetaOf as SnapshotMeta, VoteOf as Vote},
 };
-use openraft_legacy::network_v1::{
-  AppendEntriesResponse, ChunkedSnapshotReceiver, InstallSnapshotError, InstallSnapshotRequest,
-  InstallSnapshotResponse,
-};
+use tokio::sync::Mutex;
 use tonic::{Request, Response, Status};
 use tracing::{debug, error};
 
 use crate::{
   error::{Error, Result},
+  network::InstallSnapshotRequest,
   proto::{
     RaftMessage,
     raft_service_server::{RaftService, RaftServiceServer},
   },
-  types::RaftTypeConfig,
+  types::{RaftTypeConfig, Snapshot},
 };
 
 /// Trait for handling Raft RPCs.
@@ -36,7 +37,7 @@ pub trait RaftServiceHandler: Send + Sync + 'static {
   async fn append_entries(
     &self,
     req: AppendEntriesRequest<RaftTypeConfig>,
-  ) -> std::result::Result<AppendEntriesResponse<RaftTypeConfig>, RaftError<RaftTypeConfig>>;
+  ) -> std::result::Result<StreamAppendResult<RaftTypeConfig>, RaftError<RaftTypeConfig>>;
 
   async fn vote(
     &self,
@@ -45,11 +46,9 @@ pub trait RaftServiceHandler: Send + Sync + 'static {
 
   async fn install_snapshot(
     &self,
-    req: InstallSnapshotRequest<RaftTypeConfig>,
-  ) -> std::result::Result<
-    InstallSnapshotResponse<RaftTypeConfig>,
-    RaftError<RaftTypeConfig, InstallSnapshotError>,
-  >;
+    vote: Vote<RaftTypeConfig>,
+    snapshot: Snapshot<RaftTypeConfig>,
+  ) -> std::result::Result<SnapshotResponse<RaftTypeConfig>, Fatal<RaftTypeConfig>>;
 }
 
 // Implement RaftServiceHandler for OpenRaft's Raft instance
@@ -58,11 +57,11 @@ impl RaftServiceHandler for openraft::Raft<RaftTypeConfig, crate::storage::Surre
   async fn append_entries(
     &self,
     req: AppendEntriesRequest<RaftTypeConfig>,
-  ) -> std::result::Result<AppendEntriesResponse<RaftTypeConfig>, RaftError<RaftTypeConfig>> {
+  ) -> std::result::Result<StreamAppendResult<RaftTypeConfig>, RaftError<RaftTypeConfig>> {
     self
       .append_entries(req)
       .await
-      .map(AppendEntriesResponse::from)
+      .map(|result| result.map_err(Into::into))
   }
 
   async fn vote(
@@ -74,19 +73,24 @@ impl RaftServiceHandler for openraft::Raft<RaftTypeConfig, crate::storage::Surre
 
   async fn install_snapshot(
     &self,
-    req: InstallSnapshotRequest<RaftTypeConfig>,
-  ) -> std::result::Result<
-    InstallSnapshotResponse<RaftTypeConfig>,
-    RaftError<RaftTypeConfig, InstallSnapshotError>,
-  > {
-    ChunkedSnapshotReceiver::install_snapshot(self, req).await
+    vote: Vote<RaftTypeConfig>,
+    snapshot: Snapshot<RaftTypeConfig>,
+  ) -> std::result::Result<SnapshotResponse<RaftTypeConfig>, Fatal<RaftTypeConfig>> {
+    self.install_full_snapshot(vote, snapshot).await
   }
+}
+
+struct SnapshotBuffer {
+  vote: Vote<RaftTypeConfig>,
+  meta: SnapshotMeta<RaftTypeConfig>,
+  data: Vec<u8>,
 }
 
 /// gRPC server implementation for RaftService
 pub struct RaftGrpcServer<H> {
   /// The Raft service handler
   handler: Arc<H>,
+  snapshot_buffers: Arc<Mutex<HashMap<String, SnapshotBuffer>>>,
 }
 
 impl<H> RaftGrpcServer<H>
@@ -94,7 +98,90 @@ where
   H: RaftServiceHandler,
 {
   pub fn new(handler: Arc<H>) -> Self {
-    Self { handler }
+    Self {
+      handler,
+      snapshot_buffers: Arc::new(Mutex::new(HashMap::new())),
+    }
+  }
+
+  async fn receive_snapshot_chunk(
+    &self,
+    req: InstallSnapshotRequest<RaftTypeConfig>,
+  ) -> std::result::Result<Option<(Vote<RaftTypeConfig>, Snapshot<RaftTypeConfig>)>, Status> {
+    let snapshot_id = req.snapshot_id.clone();
+    let mut buffers = self.snapshot_buffers.lock().await;
+
+    if req.offset == 0 {
+      buffers.insert(
+        snapshot_id.clone(),
+        SnapshotBuffer {
+          vote: req.vote,
+          meta: req.meta.clone(),
+          data: Vec::new(),
+        },
+      );
+    }
+
+    let buffer = buffers.get_mut(&snapshot_id).ok_or_else(|| {
+      Status::failed_precondition(format!(
+        "snapshot transfer {snapshot_id} has no first chunk"
+      ))
+    })?;
+
+    if buffer.meta != req.meta {
+      return Err(Status::invalid_argument(
+        "snapshot metadata changed during transfer",
+      ));
+    }
+
+    let expected_offset = buffer.data.len() as u64;
+    let chunk_end = req
+      .offset
+      .checked_add(req.data.len() as u64)
+      .ok_or_else(|| Status::invalid_argument("snapshot chunk offset overflow"))?;
+
+    if req.offset > expected_offset {
+      return Err(Status::out_of_range(format!(
+        "snapshot chunk starts at {}, expected {}",
+        req.offset, expected_offset
+      )));
+    }
+
+    if req.offset < expected_offset {
+      let start = usize::try_from(req.offset)
+        .map_err(|_| Status::out_of_range("snapshot chunk offset does not fit in usize"))?;
+      let end = start
+        .checked_add(req.data.len())
+        .ok_or_else(|| Status::invalid_argument("snapshot chunk length overflow"))?;
+      if end > buffer.data.len() || buffer.data[start .. end] != req.data {
+        return Err(Status::aborted(
+          "snapshot chunk conflicts with received data",
+        ));
+      }
+    } else {
+      buffer.data.extend_from_slice(&req.data);
+    }
+
+    if !req.done {
+      return Ok(None);
+    }
+
+    if chunk_end != buffer.data.len() as u64 {
+      return Err(Status::invalid_argument(
+        "final snapshot chunk is incomplete",
+      ));
+    }
+
+    let buffer = buffers
+      .remove(&snapshot_id)
+      .expect("snapshot buffer exists while holding the mutex");
+    Ok(Some((
+      buffer.vote,
+      Snapshot::<RaftTypeConfig> {
+        meta: buffer.meta,
+        snapshot: Cursor::new(buffer.data),
+      },
+    )))
   }
 }
 
@@ -174,10 +261,18 @@ where
 
     debug!(vote = %req.vote, offset = req.offset, done = req.done, "Received InstallSnapshot");
 
-    let resp = self.handler.install_snapshot(req).await.map_err(|e| {
-      error!(error = ?e, "InstallSnapshot failed");
-      Status::internal(format!("Raft operation failed: {}", e))
-    })?;
+    let request_vote = req.vote;
+    let resp = match self.receive_snapshot_chunk(req).await? {
+      Some((vote, snapshot)) => self
+        .handler
+        .install_snapshot(vote, snapshot)
+        .await
+        .map_err(|e| {
+          error!(error = ?e, "InstallSnapshot failed");
+          Status::internal(format!("Raft operation failed: {}", e))
+        })?,
+      None => SnapshotResponse::new(request_vote),
+    };
 
     let resp_payload = postcard::to_stdvec(&resp).map_err(|e| {
       error!(error = %e, "Failed to serialize InstallSnapshotResponse");

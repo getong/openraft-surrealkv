@@ -3,7 +3,7 @@
 //! # Overview
 //!
 //! Build a production-oriented distributed KV system by combining:
-//! - **OpenRaft 0.10.0-alpha.15** (default) or **openraft-legacy 0.10.0-alpha.15** for consensus
+//! - **OpenRaft 0.10.2** for consensus and network APIs
 //! - **SurrealKV 0.20+** as the LSM-based storage engine
 //!
 //! # Architecture

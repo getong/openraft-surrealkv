@@ -7,9 +7,8 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
-use openraft_legacy::network_v1::{
-  AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
+use openraft::raft::{
+  AppendEntriesRequest, SnapshotResponse, StreamAppendResult, VoteRequest, VoteResponse,
 };
 use tokio::sync::Mutex;
 use tonic::transport::Channel;
@@ -17,6 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
   error::{Error, Result},
+  network::InstallSnapshotRequest,
   proto::{RaftMessage, raft_service_client::RaftServiceClient},
   types::{NodeId, RaftTypeConfig},
 };
@@ -93,7 +93,7 @@ impl RaftGrpcClient {
   pub async fn append_entries(
     &mut self,
     req: AppendEntriesRequest<RaftTypeConfig>,
-  ) -> Result<AppendEntriesResponse<RaftTypeConfig>> {
+  ) -> Result<StreamAppendResult<RaftTypeConfig>> {
     let payload = postcard::to_stdvec(&req)
       .map_err(|e| Error::Serialization(format!("Failed to serialize request: {}", e)))?;
 
@@ -140,7 +140,7 @@ impl RaftGrpcClient {
       }
     };
 
-    let resp: AppendEntriesResponse<RaftTypeConfig> =
+    let resp: StreamAppendResult<RaftTypeConfig> =
       postcard::from_bytes(&response.into_inner().payload)
         .map_err(|e| Error::Serialization(format!("Failed to deserialize response: {}", e)))?;
 
@@ -211,7 +211,7 @@ impl RaftGrpcClient {
   pub async fn install_snapshot(
     &mut self,
     req: InstallSnapshotRequest<RaftTypeConfig>,
-  ) -> Result<InstallSnapshotResponse<RaftTypeConfig>> {
+  ) -> Result<SnapshotResponse<RaftTypeConfig>> {
     let payload = postcard::to_stdvec(&req)
       .map_err(|e| Error::Serialization(format!("Failed to serialize request: {}", e)))?;
 
@@ -258,7 +258,7 @@ impl RaftGrpcClient {
       }
     };
 
-    let resp: InstallSnapshotResponse<RaftTypeConfig> =
+    let resp: SnapshotResponse<RaftTypeConfig> =
       postcard::from_bytes(&response.into_inner().payload)
         .map_err(|e| Error::Serialization(format!("Failed to deserialize response: {}", e)))?;
 
