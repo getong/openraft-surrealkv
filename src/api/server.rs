@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{future::Future, net::SocketAddr, sync::Arc};
 
 use axum::{
   Router,
@@ -130,11 +130,20 @@ impl HttpServer {
 
   /// Serve requests on the configured address until shutdown or error.
   pub async fn serve(self) -> anyhow::Result<()> {
+    self.serve_with_shutdown(std::future::pending::<()>()).await
+  }
+
+  /// Serve requests until `shutdown` resolves, then drain in-flight requests.
+  pub async fn serve_with_shutdown(
+    self,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+  ) -> anyhow::Result<()> {
     info!("HTTP server listening on {}", self.addr);
 
     let listener = tokio::net::TcpListener::bind(self.addr).await?;
 
     axum::serve(listener, self.app)
+      .with_graceful_shutdown(shutdown)
       .await
       .map_err(|e| anyhow::anyhow!("HTTP server error: {}", e))?;
 

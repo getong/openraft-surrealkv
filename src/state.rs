@@ -295,6 +295,7 @@ impl MetadataManager {
   pub async fn save_voting_state(&self, state: VotingState) -> Result<()> {
     let bytes = postcard::to_stdvec(&state)?;
     let mut txn = self.tree.begin()?;
+    txn.set_durability(surrealkv::Durability::Immediate);
     txn.set(b"raft_vote", &bytes)?;
     txn.commit().await?;
     *self.voting_state.write().await = state;
@@ -310,6 +311,7 @@ impl MetadataManager {
   pub async fn save_applied_state(&self, state: AppliedState) -> Result<()> {
     let bytes = postcard::to_stdvec(&state)?;
     let mut txn = self.tree.begin()?;
+    txn.set_durability(surrealkv::Durability::Immediate);
     txn.set(b"raft_applied", &bytes)?;
     txn.commit().await?;
     *self.applied_state.write().await = state;
@@ -325,6 +327,7 @@ impl MetadataManager {
   pub async fn save_snapshot_state(&self, state: SnapshotMetaState) -> Result<()> {
     let bytes = postcard::to_stdvec(&state)?;
     let mut txn = self.tree.begin()?;
+    txn.set_durability(surrealkv::Durability::Immediate);
     txn.set(b"raft_snapshot_meta", &bytes)?;
     txn.commit().await?;
     *self.snapshot_state.write().await = state;
@@ -340,6 +343,7 @@ impl MetadataManager {
   pub async fn save_merge_progress_state(&self, state: MergeProgressState) -> Result<()> {
     let bytes = postcard::to_stdvec(&state)?;
     let mut txn = self.tree.begin()?;
+    txn.set_durability(surrealkv::Durability::Immediate);
     txn.set(b"raft_merge_progress", &bytes)?;
     txn.commit().await?;
     *self.merge_progress_state.write().await = state;
@@ -361,6 +365,7 @@ impl MetadataManager {
     let merge_bytes = postcard::to_stdvec(&merge_state)?;
 
     let mut txn = self.tree.begin()?;
+    txn.set_durability(surrealkv::Durability::Immediate);
     txn.set(b"raft_snapshot_meta", &snapshot_bytes)?;
     txn.set(b"raft_merge_progress", &merge_bytes)?;
     txn.commit().await?;

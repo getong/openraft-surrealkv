@@ -39,8 +39,6 @@ async fn main() -> anyhow::Result<()> {
   );
 
   // Startup phase: prepare storage backend and merge-recovery state.
-  config.ensure_data_dir()?;
-
   info!(
     "Initializing SurrealKV storage at {:?}",
     config.node.data_dir
@@ -140,6 +138,7 @@ async fn main() -> anyhow::Result<()> {
   }
 
   let mut http_server_handle = None;
+  let mut http_shutdown_tx = None;
   if config.http.enabled {
     let mut http_server = HttpServer::with_raft(
       storage.clone(),
@@ -151,11 +150,18 @@ async fn main() -> anyhow::Result<()> {
       http_server = http_server.with_discovery(runtime.discovery.clone(), raft_node.clone());
     }
 
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    http_shutdown_tx = Some(tx);
     let addr = format!("0.0.0.0:{}", config.http.port);
     info!(addr = %addr, "Starting HTTP API server");
 
     http_server_handle = Some(tokio::spawn(async move {
-      if let Err(e) = http_server.serve().await {
+      if let Err(e) = http_server
+        .serve_with_shutdown(async move {
+          let _ = rx.await;
+        })
+        .await
+      {
         error!(error = %e, "HTTP server failed");
       }
     }));
@@ -205,13 +211,15 @@ async fn main() -> anyhow::Result<()> {
   }
 
   // Shutdown phase: stop external services and local runtime.
+  if let Some(tx) = http_shutdown_tx {
+    let _ = tx.send(());
+  }
   if let Some(tx) = raft_shutdown_tx {
     let _ = tx.send(());
   }
 
   if let Some(handle) = http_server_handle {
-    info!("Stopping HTTP server task");
-    handle.abort();
+    info!("Waiting for HTTP server to stop");
     let _ = handle.await;
   }
 
@@ -226,8 +234,6 @@ async fn main() -> anyhow::Result<()> {
   storage.tree().close().await?;
 
   info!("Shutting down gracefully...");
-  // TODO: coordinate HTTP and Raft task shutdown with bounded drain/flush deadlines.
-
   service_result
 }
 
